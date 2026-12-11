@@ -484,9 +484,12 @@ class CatalogStore:
                 pass
             self._local.conn = None
             self._local.has_fts = None
+        # Do NOT open with ?mode=ro: on POSIX, mixing O_RDONLY and O_RDWR fds to
+        # the same SQLite DB inside one process in DELETE journal mode causes
+        # fcntl lock collisions (3850 SQLITE_IOERR_LOCK). PRAGMA query_only=ON
+        # enforces read-only queries safely without triggering POSIX lock errors.
         conn = sqlite3.connect(
-            f"file:{self.db_path}?mode=ro",
-            uri=True,
+            str(self.db_path),
             timeout=10.0,
             check_same_thread=False,
         )
@@ -544,7 +547,8 @@ class CatalogStore:
         if Path(str(self.db_path) + "-wal").exists():
             return False
         try:
-            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5.0)
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            conn.execute("PRAGMA query_only=ON")
             conn.row_factory = sqlite3.Row
             try:
                 meta = {
@@ -1216,46 +1220,74 @@ class CatalogStore:
                     except sqlite3.Error:
                         fts_enabled = False
 
-                    for row in rows_in:
+                    for idx, row in enumerate(rows_in, 1):
                         name = row[0]
-                        conn.execute("DELETE FROM keys WHERE name = ?", (name,))
-                        conn.execute("DELETE FROM key_lengths WHERE name = ?", (name,))
-                        if fts_enabled:
-                            try:
-                                conn.execute("DELETE FROM key_trigrams WHERE name = ?", (name,))
-                            except sqlite3.Error:
-                                pass
+                        old_keys = {
+                            r[0]
+                            for r in conn.execute(
+                                "SELECT key FROM keys WHERE name = ?", (name,)
+                            )
+                        }
                         conn.execute(
                             "INSERT OR REPLACE INTO events VALUES "
                             "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             row,
                         )
-                        key_rows: set[tuple[str, str]] = set()
+                        new_keys: set[str] = set()
                         for k in (_norm_key(name), _norm_key(name).replace(" ", "")):
                             if k:
-                                key_rows.add((k, name))
+                                new_keys.add(k)
                         for alias in json.loads(row[1]):
                             ak = _norm_key(alias)
                             if ak:
-                                key_rows.add((ak, name))
-                                key_rows.add((ak.replace(" ", ""), name))
-                        for k, n in sorted(key_rows):
+                                new_keys.add(ak)
+                                new_keys.add(ak.replace(" ", ""))
+
+                        # Diff-based key maintenance: avoids 270k-row full table scans
+                        # on key_lengths (no name index) and key_trigrams (FTS5 name
+                        # UNINDEXED) that previously held an exclusive SQLite write
+                        # lock for minutes during large TNS backfills.
+                        removed_keys = old_keys - new_keys
+                        added_keys = new_keys - old_keys
+
+                        for k in removed_keys:
+                            conn.execute("DELETE FROM keys WHERE key = ?", (k,))
+                            conn.execute("DELETE FROM key_lengths WHERE key = ?", (k,))
+                            if fts_enabled and len(k) >= 3:
+                                try:
+                                    escaped = k.replace('"', '""')
+                                    conn.execute(
+                                        "DELETE FROM key_trigrams WHERE rowid IN ("
+                                        "SELECT rowid FROM key_trigrams WHERE key MATCH ? AND name = ?"
+                                        ")",
+                                        (f'"{escaped}"', name),
+                                    )
+                                except sqlite3.Error:
+                                    pass
+
+                        for k in sorted(added_keys):
                             conn.execute(
-                                "INSERT OR REPLACE INTO keys(key, name) VALUES (?,?)", (k, n)
+                                "INSERT OR REPLACE INTO keys(key, name) VALUES (?,?)", (k, name)
                             )
                             conn.execute(
                                 "INSERT OR REPLACE INTO key_lengths(key, name, length) "
                                 "VALUES (?,?,?)",
-                                (k, n, len(k)),
+                                (k, name, len(k)),
                             )
                             if fts_enabled and len(k) >= 3:
                                 try:
                                     conn.execute(
                                         "INSERT INTO key_trigrams(key, name) VALUES (?,?)",
-                                        (k, n),
+                                        (k, name),
                                     )
                                 except sqlite3.Error:
                                     pass
+
+                        # Chunk commits every 100 rows so HTTP readers never block on a
+                        # long exclusive SQLite write lock during multi-thousand-row backfills.
+                        if idx % 100 == 0 and idx < len(rows_in):
+                            conn.commit()
+                            time.sleep(0.005)
 
                     conn.execute(
                         "INSERT OR REPLACE INTO meta VALUES ('overlay_mtime', ?)",

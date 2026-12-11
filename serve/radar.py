@@ -107,7 +107,8 @@ def _recent_event_files_from_db(sne_dirs: list[Path], now_ts: float, max_age_day
         if not db_path.is_file():
             continue
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+            conn = sqlite3.connect(str(db_path), timeout=3.0)
+            conn.execute("PRAGMA query_only=ON")
             try:
                 rows = conn.execute(
                     "SELECT name FROM events WHERE sort_date >= ? ORDER BY sort_date DESC LIMIT 2000",

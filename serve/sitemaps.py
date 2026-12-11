@@ -75,7 +75,8 @@ def _read_events_from_catalog_db() -> List[Dict]:
             continue
         seen.add(resolved)
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            conn.execute("PRAGMA query_only=ON")
             try:
                 rows = conn.execute("SELECT name, date, phot, type FROM events").fetchall()
             finally:

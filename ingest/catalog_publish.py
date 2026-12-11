@@ -119,8 +119,15 @@ def _catalog_store_db_candidates() -> list[Path]:
     return uniq
 
 
+_DB_MAX_REV_BY_SIG: dict[tuple[str, int, int, int], int] = {}
+
+
 def _catalog_store_max_revision(db_path: Optional[Path] = None) -> int:
-    """Max publish_revision committed in CatalogStore meta_json (0 if unavailable)."""
+    """Max publish_revision committed in CatalogStore meta_json (0 if unavailable).
+
+    Memoized per (path, inode, mtime_ns, size) so unchanged DB files do not
+    re-scan 110k+ JSON blobs on every homepage or stats request.
+    """
     import sqlite3
 
     paths = [db_path] if db_path is not None else _catalog_store_db_candidates()
@@ -129,7 +136,17 @@ def _catalog_store_max_revision(db_path: Optional[Path] = None) -> int:
         if path is None or not path.is_file():
             continue
         try:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+            st = path.stat()
+            sig = (str(path.resolve()), st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig is not None and sig in _DB_MAX_REV_BY_SIG:
+            hwm = max(hwm, _DB_MAX_REV_BY_SIG[sig])
+            continue
+        path_hwm = 0
+        try:
+            conn = sqlite3.connect(str(path), timeout=5.0)
+            conn.execute("PRAGMA query_only=ON")
             try:
                 # JSON1: extract publish_revision from each event's meta blob.
                 row = conn.execute(
@@ -137,13 +154,14 @@ def _catalog_store_max_revision(db_path: Optional[Path] = None) -> int:
                     "AS REAL)) FROM events"
                 ).fetchone()
                 if row and row[0] is not None:
-                    hwm = max(hwm, int(float(row[0])))
+                    path_hwm = max(path_hwm, int(float(row[0])))
             finally:
                 conn.close()
         except Exception:
             # Fallback: sample via Python if json_extract unavailable / corrupt.
             try:
-                conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+                conn = sqlite3.connect(str(path), timeout=5.0)
+                conn.execute("PRAGMA query_only=ON")
                 try:
                     for (meta_raw,) in conn.execute(
                         "SELECT meta_json FROM events "
@@ -156,12 +174,17 @@ def _catalog_store_max_revision(db_path: Optional[Path] = None) -> int:
                         v = _revision_int(
                             meta.get("publish_revision") if isinstance(meta, dict) else None
                         )
-                        if v is not None and v > hwm:
-                            hwm = v
+                        if v is not None and v > path_hwm:
+                            path_hwm = v
                 finally:
                     conn.close()
             except Exception:
                 continue
+        if sig is not None:
+            if len(_DB_MAX_REV_BY_SIG) > 32:
+                _DB_MAX_REV_BY_SIG.clear()
+            _DB_MAX_REV_BY_SIG[sig] = path_hwm
+        hwm = max(hwm, path_hwm)
     return hwm
 
 

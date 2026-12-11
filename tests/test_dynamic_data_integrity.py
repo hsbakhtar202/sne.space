@@ -136,3 +136,57 @@ def test_homepage_php_syntax_valid() -> None:
     index_php = Path(__file__).resolve().parent.parent / "serve/www/index.php"
     res = subprocess.run(["php", "-l", str(index_php)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+def test_bulk_upsert_does_not_throw_ioerr_lock_or_starve_concurrent_readers(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    seed = tmp_path / "seed.json"
+    seed.write_text(
+        json.dumps([
+            {"name": f"SN202{i % 5}{i:04d}", "alias": [{"value": f"ZTF20{i:05d}"}], "discoverdate": [{"value": "2024/01/01"}]}
+            for i in range(2000)
+        ]),
+        encoding="utf-8",
+    )
+    store = catalog_store.CatalogStore(tmp_path / "catalog.db")
+    assert store.build([seed]) is True
+
+    stop = threading.Event()
+    errors: list[str] = []
+    max_read_ms = 0.0
+
+    def _reader() -> None:
+        nonlocal max_read_ms
+        while not stop.is_set():
+            t0 = time.time()
+            try:
+                res = store.query(limit=25)
+                if res["total"] <= 0:
+                    errors.append("empty_total")
+            except Exception as exc:
+                errors.append(str(exc))
+            max_read_ms = max(max_read_ms, (time.time() - t0) * 1000.0)
+            time.sleep(0.005)
+
+    rt = threading.Thread(target=_reader, daemon=True)
+    rt.start()
+    time.sleep(0.03)
+    try:
+        batch = [
+            {"name": f"AT2026c{i:04d}", "alias": [{"value": f"2026c{i:04d}"}], "discoverdate": [{"value": "2026/12/10"}]}
+            for i in range(600)
+        ]
+        t0 = time.time()
+        upserted = store.upsert_catalog_items(batch)
+        elapsed_ms = (time.time() - t0) * 1000.0
+    finally:
+        stop.set()
+        rt.join(timeout=2.0)
+        store.close()
+
+    assert upserted == 600
+    assert errors == []
+    assert elapsed_ms < 5000.0
+    assert max_read_ms < 1000.0
