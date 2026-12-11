@@ -416,6 +416,7 @@ class CatalogEngine:
         self._total_with_spectra = 0
         self._total_with_photometry = 0
         self._catalog_store: Any = None
+        self._store_recovery: Any = None
 
     @classmethod
     def get_instance(cls) -> "CatalogEngine":
@@ -425,13 +426,15 @@ class CatalogEngine:
                     cls._instance = cls()
         return cls._instance
 
-    def attach_store(self, store: Any) -> None:
+    def attach_store(self, store: Any, recovery_cb: Any = None) -> None:
         """Attach an indexed store so ``query()`` never builds the in-memory list.
 
         This is what keeps production RSS low: with a store attached, the 690 MB
         ``_items`` list is never materialised.
         """
         self._catalog_store = store
+        if recovery_cb is not None:
+            self._store_recovery = recovery_cb
         if store is not None:
             # Present the store as "loaded" so ensure_loaded() is a no-op.
             self._loaded = True
@@ -705,6 +708,34 @@ class CatalogEngine:
                 )
             except Exception as exc:
                 logger.warning("CatalogStore query failed, falling back: %s", exc)
+                cb = getattr(self, "_store_recovery", None)
+                if callable(cb):
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+                if not self._items:
+                    empty = {
+                        "total": 0,
+                        "page": max(1, int(page)),
+                        "limit": max(1, min(int(limit), 250)),
+                        "pages": 1,
+                        "has_next": False,
+                        "has_prev": False,
+                        "items": [],
+                    }
+                    return _merge_recent_into_query_result(
+                        empty,
+                        q=q,
+                        type_filter=type_filter,
+                        has_spectra=has_spectra,
+                        has_photometry=has_photometry,
+                        sort=sort,
+                        order=order,
+                        page=page,
+                        limit=limit,
+                        store=None,
+                    )
 
         self.ensure_loaded()
 

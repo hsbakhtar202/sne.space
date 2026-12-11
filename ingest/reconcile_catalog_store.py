@@ -115,35 +115,42 @@ def _resolution_for(category: str) -> str:
 def _record_discrepancy(db_path: Path, entry: dict[str, Any]) -> None:
     """Persist a held json_poorer mismatch to a resolution queue (writable conn)."""
     try:
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        from serve.catalog_store import catalog_db_lock
     except Exception:
-        return
-    try:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS reconciliation_discrepancies ("
-            " name TEXT PRIMARY KEY, category TEXT, store_phot INTEGER, json_det INTEGER,"
-            " store_spec INTEGER, json_spec INTEGER, resolution TEXT, status TEXT DEFAULT 'open',"
-            " first_seen REAL, last_seen REAL)"
-        )
-        now = time.time()
-        conn.execute(
-            "INSERT INTO reconciliation_discrepancies"
-            " (name, category, store_phot, json_det, store_spec, json_spec, resolution, status, first_seen, last_seen)"
-            " VALUES(?,?,?,?,?,?,?, 'open', ?, ?)"
-            " ON CONFLICT(name) DO UPDATE SET category=excluded.category,"
-            "  store_phot=excluded.store_phot, json_det=excluded.json_det,"
-            "  store_spec=excluded.store_spec, json_spec=excluded.json_spec,"
-            "  resolution=excluded.resolution, last_seen=excluded.last_seen",
-            (
-                entry["name"], entry["category"], entry["store_phot"], entry["json_det"],
-                entry["store_spec"], entry["json_spec"], entry["resolution"], now, now,
-            ),
-        )
-        conn.commit()
-    except Exception:
-        pass
-    finally:
-        conn.close()
+        from contextlib import nullcontext as catalog_db_lock  # type: ignore
+
+    with catalog_db_lock(db_path):
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=30.0)
+        except Exception:
+            return
+        try:
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS reconciliation_discrepancies ("
+                " name TEXT PRIMARY KEY, category TEXT, store_phot INTEGER, json_det INTEGER,"
+                " store_spec INTEGER, json_spec INTEGER, resolution TEXT, status TEXT DEFAULT 'open',"
+                " first_seen REAL, last_seen REAL)"
+            )
+            now = time.time()
+            conn.execute(
+                "INSERT INTO reconciliation_discrepancies"
+                " (name, category, store_phot, json_det, store_spec, json_spec, resolution, status, first_seen, last_seen)"
+                " VALUES(?,?,?,?,?,?,?, 'open', ?, ?)"
+                " ON CONFLICT(name) DO UPDATE SET category=excluded.category,"
+                "  store_phot=excluded.store_phot, json_det=excluded.json_det,"
+                "  store_spec=excluded.store_spec, json_spec=excluded.json_spec,"
+                "  resolution=excluded.resolution, last_seen=excluded.last_seen",
+                (
+                    entry["name"], entry["category"], entry["store_phot"], entry["json_det"],
+                    entry["store_spec"], entry["json_spec"], entry["resolution"], now, now,
+                ),
+            )
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            conn.close()
 
 
 def iter_event_files(root: Path, epochs: Iterable[str]) -> Iterable[Path]:

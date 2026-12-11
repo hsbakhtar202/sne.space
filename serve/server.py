@@ -2203,6 +2203,24 @@ def enrich_subsystem_health() -> dict:
     }
 
 
+_REQ_TLS = threading.local()
+_CRAWLER_UA_RE = re.compile(
+    r"(?:bot|crawler|spider|slurp|ahrefs|semrush|mj12bot|bytespider|gptbot|"
+    r"claudebot|anthropic|ccbot|petalbot|yandex|bingbot|googlebot|applebot|"
+    r"facebookexternalhit|meta-externalagent|amazonbot|scrapy|headless|"
+    r"bingpreview|duckduckbot|baiduspider|sogou|exabot|dotbot|rogerbot|"
+    r"dataforseo|barkrowler|turnitin|archive\.org)",
+    re.IGNORECASE,
+)
+_ENRICH_PASSIVE_CAP = max(50, int(os.environ.get("SNE_ENRICH_PASSIVE_CAP", "500")))
+_ENRICH_PASSIVE_MIN_YEAR = int(os.environ.get("SNE_ENRICH_PASSIVE_MIN_YEAR", "2025"))
+
+
+def _is_crawler_user_agent(ua: str | None = None) -> bool:
+    agent = ua if ua is not None else str(getattr(_REQ_TLS, "user_agent", "") or "")
+    return bool(agent and _CRAWLER_UA_RE.search(agent))
+
+
 def _request_enrichment(name: str, need_lightcurve: bool = True, need_spectra: bool = True) -> bool:
     """Non-blocking enrichment request. Refuses when durable storage is unavailable.
 
@@ -2211,6 +2229,37 @@ def _request_enrichment(name: str, need_lightcurve: bool = True, need_spectra: b
     """
     if not _ENRICH_READY or _ENRICH_QUEUE is None:
         return False
+    return _ENRICH_QUEUE.enqueue(name, need_lightcurve, need_spectra)
+
+
+def _request_passive_enrichment(
+    name: str,
+    need_lightcurve: bool = True,
+    need_spectra: bool = True,
+    *,
+    user_agent: str | None = None,
+) -> bool:
+    """Bounded enrichment trigger for passive page/JSON/API reads.
+
+    Protects the durable queue from being flooded with tens of thousands of
+    historical or crawler-triggered jobs:
+      * ignores search-engine / AI crawlers
+      * only enqueues recent events (default year >= 2025)
+      * sheds passive load once pending queue depth reaches SNE_ENRICH_PASSIVE_CAP
+    """
+    if not name or not _ENRICH_READY or _ENRICH_QUEUE is None:
+        return False
+    if _is_crawler_user_agent(user_agent):
+        return False
+    ym = re.search(r"(?<!\d)(20\d{2})(?!\d)", name)
+    if not ym or int(ym.group(1)) < _ENRICH_PASSIVE_MIN_YEAR:
+        return False
+    try:
+        pending_fn = getattr(_ENRICH_QUEUE, "pending_count", None)
+        if callable(pending_fn) and pending_fn() >= _ENRICH_PASSIVE_CAP:
+            return False
+    except Exception:
+        pass
     return _ENRICH_QUEUE.enqueue(name, need_lightcurve, need_spectra)
 
 
@@ -2316,14 +2365,13 @@ def _event_page(
         except Exception:
             pass
 
-    # Queue enrichment for genuinely incomplete records, without blocking.
+    # Queue enrichment for genuinely incomplete recent records, without blocking
+    # or letting search-engine crawlers flood the durable queue.
     try:
         need_lc = len(meta.get("photometry", []) or []) <= 1
         need_spec = not meta.get("spectra")
-        year_match = re.search(r"(?<!\d)(20\d{2})(?!\d)", name)
-        if enrich_event is not None and (need_lc or need_spec) and year_match:
-            if int(year_match.group(1)) >= 2024:
-                _request_enrichment(name, need_lightcurve=need_lc, need_spectra=need_spec)
+        if enrich_event is not None and (need_lc or need_spec):
+            _request_passive_enrichment(name, need_lightcurve=need_lc, need_spectra=need_spec)
     except Exception:
         pass
 
@@ -4095,6 +4143,7 @@ class Handler(SimpleHTTPRequestHandler):
         self._send(405, "application/json; charset=utf-8", b'{"error":"Method not allowed"}')
 
     def do_GET(self):
+        _REQ_TLS.user_agent = self.headers.get("User-Agent", "")
         parsed = urllib.parse.urlparse(self.path)
         path = urllib.parse.unquote(parsed.path)
         query = urllib.parse.parse_qs(parsed.query)
@@ -4110,6 +4159,15 @@ class Handler(SimpleHTTPRequestHandler):
                 "status": "ok",
                 "uptime_seconds": round(time.time() - _START_TIME, 1),
                 "revision": _deployed_revision(),
+                "tns_recent": {
+                    "state": _TNS_LOOP_STATUS.get("state"),
+                    "runs": _TNS_LOOP_STATUS.get("runs"),
+                    "successes": _TNS_LOOP_STATUS.get("successes"),
+                    "failures": _TNS_LOOP_STATUS.get("failures"),
+                    "last_success_at": _TNS_LOOP_STATUS.get("last_success_at"),
+                    "last_count": _TNS_LOOP_STATUS.get("last_count"),
+                    "last_error": _TNS_LOOP_STATUS.get("last_error"),
+                },
             }
             self._send(200, "application/json; charset=utf-8",
                        json.dumps(payload).encode("utf-8"), {"Cache-Control": "no-store"})
@@ -4713,7 +4771,12 @@ class Handler(SimpleHTTPRequestHandler):
             # SQL-side filter: no 110k-record Python scan, no in-memory dict.
             store = _get_catalog_store()
             if store is not None:
-                res = store.query(type_filter=target_type or "all", limit=limit)
+                try:
+                    res = store.query(type_filter=target_type or "all", limit=limit)
+                except Exception as exc:
+                    print(f"[/api/by-type] CatalogStore query failed: {exc}", flush=True)
+                    _get_catalog_store(rebuild_if_stale=True)
+                    res = {"items": []}
                 for rec in res.get("items", []):
                     matches.append({
                         "name": rec["name"],
@@ -4885,7 +4948,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if (quantity == "spectra" and not q_data) or (
                             quantity == "photometry" and len(q_data) <= 1
                         ):
-                            _request_enrichment(
+                            _request_passive_enrichment(
                                 canon or raw_event,
                                 need_lightcurve=(quantity == "photometry"),
                                 need_spectra=(quantity == "spectra"),
@@ -4964,7 +5027,7 @@ class Handler(SimpleHTTPRequestHandler):
             raw = event_json_target
             # ?enrich=1 used to call a provider synchronously here. It is now a
             # request to *queue* work; the response is served from disk either way.
-            if enrich_req:
+            if enrich_req and not _is_crawler_user_agent():
                 _request_enrichment(raw)
             canon, fp = _find_event_file(raw)
             if fp and fp.is_file():
@@ -4979,7 +5042,7 @@ class Handler(SimpleHTTPRequestHandler):
             # still machine-readable instead of a hard 404.
             cat_meta = _get_catalog_entry(raw)
             if cat_meta:
-                _request_enrichment(raw)
+                _request_passive_enrichment(cat_meta.get("name") or raw)
                 payload = json.dumps({cat_meta.get("name") or raw: cat_meta}, indent=2).encode("utf-8")
                 self._send(200, "application/json; charset=utf-8", payload, {
                     "Content-Disposition": f'attachment; filename="{(cat_meta.get("name") or raw)}.json"',
@@ -5021,7 +5084,7 @@ class Handler(SimpleHTTPRequestHandler):
                 resolved, entered = _resolve_event(raw)
                 # ?enrich=1 only queues work; it never blocks this response and it
                 # cannot be used to drive unbounded provider traffic.
-                if enrich_req:
+                if enrich_req and not _is_crawler_user_agent():
                     _request_enrichment(resolved or _normalize_event_name(raw))
                 canon, fp = _find_event_file(raw)
                 # Staleness is handled by the enrichment worker's own TTL logic and
@@ -5288,6 +5351,19 @@ def _catalog_for_table() -> tuple[bytes, bytes] | None:
         return raw, packed
 
 
+_TNS_LOOP_STATUS: dict = {
+    "state": "starting",
+    "runs": 0,
+    "successes": 0,
+    "failures": 0,
+    "last_run_start": None,
+    "last_run_finish": None,
+    "last_success_at": None,
+    "last_count": 0,
+    "last_error": None,
+}
+
+
 def _recent_tns_loop() -> None:
     """Refresh classified supernovae from the public TNS search on a fixed interval."""
     import time
@@ -5301,14 +5377,26 @@ def _recent_tns_loop() -> None:
         poll_s = 15 * 60
     poll_s = max(5.0, poll_s)
     while True:
+        _TNS_LOOP_STATUS["state"] = "running"
+        _TNS_LOOP_STATUS["runs"] = int(_TNS_LOOP_STATUS.get("runs") or 0) + 1
+        _TNS_LOOP_STATUS["last_run_start"] = round(time.time(), 1)
         try:
             from ingest.pull_recent import pull_recent
             count = pull_recent()
             _write_authoritative_catalog_stats()
             _invalidate_page_cache()
+            _TNS_LOOP_STATUS["successes"] = int(_TNS_LOOP_STATUS.get("successes") or 0) + 1
+            _TNS_LOOP_STATUS["last_success_at"] = round(time.time(), 1)
+            _TNS_LOOP_STATUS["last_count"] = int(count or 0)
+            _TNS_LOOP_STATUS["last_error"] = None
             print(f"TNS recent pull stored {count} classified supernovae", flush=True)
         except Exception as exc:
+            _TNS_LOOP_STATUS["failures"] = int(_TNS_LOOP_STATUS.get("failures") or 0) + 1
+            _TNS_LOOP_STATUS["last_error"] = str(exc)[:300]
             print(f"TNS recent pull failed: {exc}", flush=True)
+        finally:
+            _TNS_LOOP_STATUS["last_run_finish"] = round(time.time(), 1)
+            _TNS_LOOP_STATUS["state"] = "sleeping"
         time.sleep(poll_s)
 
 
@@ -5385,7 +5473,10 @@ def _warm_catalog_store() -> None:
         if store is None:
             return
         if CatalogEngine is not None:
-            CatalogEngine.get_instance().attach_store(store)
+            CatalogEngine.get_instance().attach_store(
+                store,
+                recovery_cb=lambda: _get_catalog_store(rebuild_if_stale=True),
+            )
         _write_authoritative_catalog_stats()
         _invalidate_page_cache()
         print(
@@ -5487,6 +5578,13 @@ def _health_payload() -> dict:
             store_stats = st.stats()
     except Exception as exc:
         store_stats = {"error": str(exc)}
+    pq_snap = {}
+    try:
+        from ingest import provider_quota as _pq
+
+        pq_snap = _pq.snapshot()
+    except Exception:
+        pass
     return {
         "status": "ok",
         "revision": _deployed_revision(),
@@ -5508,6 +5606,8 @@ def _health_payload() -> dict:
         "enrich_queue": _ENRICH_QUEUE.stats() if _ENRICH_QUEUE is not None else {},
         "enrich_subsystem": enrich_subsystem_health(),
         "enrich_available": enrich_event is not None and _ENRICH_READY,
+        "tns_recent_loop": dict(_TNS_LOOP_STATUS),
+        "provider_quota": pq_snap,
     }
 
 

@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 _lock = threading.RLock()
+_priority_thread_lock = threading.RLock()
+_tls = threading.local()
 _next_ok: dict[str, float] = {"tns": 0.0, "alerce": 0.0}
 _min_interval: dict[str, float] = {"tns": 0.6, "alerce": 0.35}
 _counters: dict[str, int] = {
@@ -38,9 +40,17 @@ _counters: dict[str, int] = {
     "alerce_backoff_s_total": 0,
     "backfill_yields": 0,
 }
-_backfill_depth: int = 0
+_backfill_active_threads: int = 0
 _priority_fh = None  # type: ignore
 _priority_local_holders = 0
+
+
+def _tls_backfill_depth() -> int:
+    return int(getattr(_tls, "backfill_depth", 0))
+
+
+def _tls_priority_depth() -> int:
+    return int(getattr(_tls, "priority_depth", 0))
 
 
 def _runtime_lock_dir() -> Path:
@@ -107,40 +117,55 @@ def recent_ingest_priority() -> Iterator[None]:
     """Hold discovery priority for the entire ``pull_recent`` cycle (cross-process).
 
     Uses an exclusive ``fcntl`` lock on the shared runtime volume. Nested-safe
-    within one process. Backfill never holds this lock — it only waits on it.
+    within one thread and thread-safe across threads in the same process.
+    Backfill never holds this lock — it only waits on it.
     """
     global _priority_fh, _priority_local_holders
+    if _tls_priority_depth() > 0:
+        _tls.priority_depth = _tls_priority_depth() + 1
+        try:
+            yield
+        finally:
+            _tls.priority_depth = max(0, _tls_priority_depth() - 1)
+        return
+
     fcntl = _fcntl()
     priority, _, _ = _lock_paths()
     priority.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(priority, "a+", encoding="utf-8")
-    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-    fh.seek(0)
-    fh.truncate()
-    fh.write(f"pid={os.getpid()} ts={time.time():.3f}\n")
-    fh.flush()
-    with _lock:
-        _priority_local_holders += 1
-        if _priority_fh is None:
-            _priority_fh = fh
-        else:
-            fh.close()
-            fh = _priority_fh
-    try:
-        yield
-    finally:
+    with _priority_thread_lock:
+        fh = open(priority, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            fh.seek(0)
+            fh.truncate()
+            fh.write(f"pid={os.getpid()} tid={threading.get_ident()} ts={time.time():.3f}\n")
+            fh.flush()
+        except Exception:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            raise
         with _lock:
-            _priority_local_holders = max(0, _priority_local_holders - 1)
-            if _priority_local_holders == 0:
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                except Exception:
-                    pass
-                try:
-                    fh.close()
-                except Exception:
-                    pass
-                _priority_fh = None
+            _priority_local_holders += 1
+            _priority_fh = fh
+        _tls.priority_depth = 1
+        try:
+            yield
+        finally:
+            _tls.priority_depth = 0
+            with _lock:
+                _priority_local_holders = max(0, _priority_local_holders - 1)
+                if _priority_local_holders == 0:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+                    _priority_fh = None
 
 
 def _lease_active() -> bool:
@@ -155,6 +180,8 @@ def _lease_active() -> bool:
 
 def discovery_priority_held() -> bool:
     """Non-blocking check: is discovery currently holding the priority lock?"""
+    if _priority_local_holders > 0:
+        return True
     fcntl = _fcntl()
     priority, _, _ = _lock_paths()
     priority.parent.mkdir(parents=True, exist_ok=True)
@@ -180,7 +207,10 @@ def wait_for_recent_priority(poll: float = 0.5) -> None:
 
     Safe to call from backfill between / during provider backoff sleeps so a
     historical job cannot monopolize the provider lane once discovery starts.
+    A thread currently holding ``recent_ingest_priority()`` never waits on itself.
     """
+    if _tls_priority_depth() > 0:
+        return
     while discovery_priority_held():
         with _lock:
             _counters["backfill_yields"] = int(_counters.get("backfill_yields", 0)) + 1
@@ -189,15 +219,26 @@ def wait_for_recent_priority(poll: float = 0.5) -> None:
 
 @contextmanager
 def backfill_mode() -> Iterator[None]:
-    """Mark this section as historical backfill so acquire() yields to discovery."""
-    global _backfill_depth
-    with _lock:
-        _backfill_depth += 1
+    """Mark *this thread* as historical backfill so acquire() yields to discovery.
+
+    Thread-local: background enrichment worker threads running in the same
+    process as ``pull_recent`` must never taint the discovery thread as backfill
+    (which previously caused a 3-way self-deadlock on the priority lock).
+    """
+    global _backfill_active_threads
+    prev = _tls_backfill_depth()
+    _tls.backfill_depth = prev + 1
+    if prev == 0:
+        with _lock:
+            _backfill_active_threads += 1
     try:
         yield
     finally:
-        with _lock:
-            _backfill_depth = max(0, _backfill_depth - 1)
+        nxt = max(0, _tls_backfill_depth() - 1)
+        _tls.backfill_depth = nxt
+        if nxt == 0 and prev == 0:
+            with _lock:
+                _backfill_active_threads = max(0, _backfill_active_threads - 1)
 
 
 def _interruptible_sleep(seconds: float, *, yield_to_discovery: bool) -> None:
@@ -219,7 +260,8 @@ def acquire(provider: str, *, is_backfill: bool = False) -> None:
     never hold the discovery priority lock during the subsequent HTTP wait.
     """
     provider = provider.lower().strip()
-    as_backfill = is_backfill or _backfill_depth > 0
+    in_priority = _tls_priority_depth() > 0
+    as_backfill = (not in_priority) and (is_backfill or _tls_backfill_depth() > 0)
     if as_backfill:
         wait_for_recent_priority()
     with _lock:
@@ -265,7 +307,7 @@ def snapshot() -> dict:
             "priority_local_holders": _priority_local_holders,
             "discovery_priority_held": discovery_priority_held(),
             "lease_active": _lease_active(),
-            "backfill_depth": _backfill_depth,
+            "backfill_depth": _backfill_active_threads,
             "coordination": lock_coordination_ok(),
             "counters": dict(_counters),
         }

@@ -97,18 +97,34 @@ class DurableEnrichmentQueue:
             self._conn.commit()
         except sqlite3.OperationalError:
             pass  # column already exists
-        # Purge pre-2025 stampede backlog if the queue was flooded (>1,000 pending
-        # rows from _fetch_remote_event scanning historical names).
+        # Purge stampede/bot-crawl backlog if the queue was flooded (>1,000 pending
+        # rows). First drop pre-2025 historical rows; if still flooded, keep only
+        # the 500 most recent jobs (prioritising aged-recovery rows) so a container
+        # restart immediately drains current discoveries instead of chewing through
+        # 96k stale crawler hits for weeks.
         try:
             n_pend = self._conn.execute(
-                "SELECT COUNT(*) FROM enrich_jobs WHERE status IN ('queued','retry')"
+                "SELECT COUNT(*) FROM enrich_jobs WHERE status IN ('queued','retry','leased')"
             ).fetchone()[0]
             if int(n_pend or 0) > 1000:
                 with self._conn:
                     self._conn.execute(
-                        "DELETE FROM enrich_jobs WHERE status IN ('queued','retry') "
-                        "AND name NOT LIKE '%2025%' AND name NOT LIKE '%2026%'"
+                        "DELETE FROM enrich_jobs WHERE status IN ('queued','retry','leased') "
+                        "AND name NOT LIKE '%2025%' AND name NOT LIKE '%2026%' AND name NOT LIKE '%2027%'"
                     )
+                    n_left = self._conn.execute(
+                        "SELECT COUNT(*) FROM enrich_jobs WHERE status IN ('queued','retry','leased')"
+                    ).fetchone()[0]
+                    if int(n_left or 0) > 500:
+                        self._conn.execute(
+                            "DELETE FROM enrich_jobs "
+                            "WHERE status IN ('queued','retry','leased') "
+                            "AND name NOT IN ("
+                            "  SELECT name FROM enrich_jobs "
+                            "  WHERE status IN ('queued','retry','leased') "
+                            "  ORDER BY priority DESC, enqueued_at DESC LIMIT 500"
+                            ")"
+                        )
         except sqlite3.OperationalError:
             pass
         self._started = False
@@ -266,6 +282,13 @@ class DurableEnrichmentQueue:
             self._wake.notify_all()
 
     # -- stats -----------------------------------------------------------
+
+    def pending_count(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM enrich_jobs WHERE status IN ('queued','retry','leased')"
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

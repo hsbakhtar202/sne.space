@@ -1,0 +1,241 @@
+"""Regression tests for the Nov-Dec 2026 production auto-update outage.
+
+Covers the four root causes verified against live sne.space:
+  1. Intra-process 3-way deadlock in ``provider_quota`` when background
+     ``backfill_mode()`` workers ran in the same process as
+     ``recent_ingest_priority()`` (global ``_backfill_depth`` made discovery
+     wait on its own priority lock forever).
+  2. SQLite ``catalog.db`` corruption when ``upsert_catalog_items()`` enabled
+     WAL mode and ``CatalogStore.build()`` ran ``os.replace`` without clearing
+     sidecars or serializing across instances, plus stale thread-local handles
+     and silent empty fallback in ``CatalogEngine.query()``.
+  3. Startup purge and passive request-path caps preventing crawler floods in
+     ``DurableEnrichmentQueue``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def test_provider_quota_no_intra_process_deadlock(tmp_path: Path, monkeypatch) -> None:
+    """Discovery inside recent_ingest_priority() must NEVER deadlock when another
+    thread in the same process is inside backfill_mode()."""
+    monkeypatch.setenv("SNE_INGEST_LOCK_DIR", str(tmp_path))
+    from ingest import provider_quota
+
+    bf_entered = threading.Event()
+    disc_holding = threading.Event()
+    disc_done = threading.Event()
+    bf_done = threading.Event()
+    errors: list[BaseException] = []
+
+    def backfill_worker() -> None:
+        try:
+            with provider_quota.backfill_mode():
+                bf_entered.set()
+                # Wait until discovery holds priority, then call acquire()
+                assert disc_holding.wait(timeout=5.0)
+                provider_quota.acquire("tns")
+                bf_done.set()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def discovery_worker() -> None:
+        try:
+            assert bf_entered.wait(timeout=5.0)
+            with provider_quota.recent_ingest_priority():
+                disc_holding.set()
+                # Nested re-entry must also not self-deadlock
+                with provider_quota.recent_ingest_priority():
+                    provider_quota.acquire("tns")
+                time.sleep(0.25)
+                # Backfill must still be waiting while discovery holds priority
+                assert not bf_done.is_set(), "backfill bypassed discovery priority"
+            disc_done.set()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_bf = threading.Thread(target=backfill_worker, daemon=True)
+    t_disc = threading.Thread(target=discovery_worker, daemon=True)
+    t_bf.start()
+    t_disc.start()
+
+    assert disc_done.wait(timeout=5.0), "discovery deadlocked while backfill_mode() was active!"
+    assert bf_done.wait(timeout=5.0), "backfill failed to resume after discovery released priority"
+    t_disc.join(timeout=2.0)
+    t_bf.join(timeout=2.0)
+    assert not errors, f"unexpected worker errors: {errors}"
+    assert not provider_quota.discovery_priority_held()
+
+
+def test_catalog_store_concurrent_upsert_and_build_no_wal_corruption(tmp_path: Path) -> None:
+    """Concurrent build() + upsert_catalog_items() across distinct CatalogStore
+    instances must never leave -wal/-shm files or corrupt catalog.db, and
+    existing reader threads must see updated rows immediately."""
+    from serve.catalog_store import CatalogStore
+
+    primary = tmp_path / "catalog.min.json"
+    recent = tmp_path / "recent-catalog.min.json"
+    db_path = tmp_path / "catalog.db"
+
+    base_items = [
+        {
+            "name": f"SN2026a{i:03d}",
+            "discoverdate": [{"value": f"2026/11/{(i % 28) + 1:02d}"}],
+            "claimedtype": [{"value": "Ia"}],
+            "photolink": "1,0",
+            "spectralink": "0",
+        }
+        for i in range(120)
+    ]
+    primary.write_text(json.dumps(base_items), encoding="utf-8")
+    recent.write_text(json.dumps([]), encoding="utf-8")
+
+    store1 = CatalogStore(db_path)
+    assert store1.build([primary, recent], force=True) is True
+    assert not Path(str(db_path) + "-wal").exists()
+    assert not Path(str(db_path) + "-shm").exists()
+
+    # Open a persistent read-only handle on this thread.
+    res0 = store1.query(limit=5)
+    assert res0["total"] == 120
+
+    # Upsert via a *separate* CatalogStore instance (as publish_catalog_items does)
+    # and run a forced rebuild concurrently to stress-test locking and generation tracking.
+    store2 = CatalogStore(db_path)
+    store2.load_existing()
+
+    new_item = {
+        "name": "SN2026zzzz",
+        "discoverdate": [{"value": "2026/12/11"}],
+        "claimedtype": [{"value": "Ia"}],
+        "photolink": "12,0",
+        "spectralink": "2",
+    }
+    recent.write_text(json.dumps([new_item]), encoding="utf-8")
+
+    errs: list[BaseException] = []
+
+    def do_upserts() -> None:
+        try:
+            for k in range(5):
+                item = dict(new_item)
+                item["photolink"] = f"{12 + k},0"
+                assert store2.upsert_catalog_items([item]) == 1
+        except BaseException as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    def do_rebuilds() -> None:
+        try:
+            for _ in range(3):
+                store1.build([primary, recent], force=True)
+        except BaseException as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    t1 = threading.Thread(target=do_upserts)
+    t2 = threading.Thread(target=do_rebuilds)
+    t1.start()
+    t2.start()
+    t1.join(timeout=20.0)
+    t2.join(timeout=20.0)
+    assert not errs, f"concurrent build/upsert errors: {errs}"
+
+    # No WAL sidecars left behind
+    assert not Path(str(db_path) + "-wal").exists()
+    assert not Path(str(db_path) + "-shm").exists()
+
+    # Integrity check must pass
+    conn = sqlite3.connect(str(db_path))
+    try:
+        ic = conn.execute("PRAGMA integrity_check").fetchall()
+        assert ic == [("ok",)], f"integrity_check failed: {ic}"
+    finally:
+        conn.close()
+
+    # Original thread-local reader handle automatically refreshes via generation counter
+    res1 = store1.query(q="SN2026zzzz", limit=5)
+    assert res1["total"] == 1
+    assert res1["items"][0]["name"] == "SN2026zzzz"
+
+    # Incremental upsert refreshes overlay fingerprint so is_stale() stays False
+    recent.write_text(json.dumps([new_item]), encoding="utf-8")
+    assert store2.upsert_catalog_items([new_item]) == 1
+    assert store1.is_stale([primary, recent]) is False
+
+
+def test_catalog_engine_recovers_instead_of_returning_empty_on_store_error(tmp_path: Path, monkeypatch) -> None:
+    """When CatalogStore.query() raises, CatalogEngine must invoke recovery_cb and
+    fall back to recent-catalog.min.json instead of returning total=0."""
+    from serve import catalog_engine
+
+    recent_file = tmp_path / "recent-catalog.min.json"
+    recent_file.write_text(
+        json.dumps([
+            {
+                "name": "SN2026amtm",
+                "discoverdate": [{"value": "2026/12/10"}],
+                "claimedtype": [{"value": "SN Ia"}],
+                "photolink": "5,0",
+                "spectralink": "1",
+            }
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(catalog_engine, "_runtime_recent_path", lambda: recent_file)
+
+    class _BrokenStore:
+        def query(self, **_kwargs):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+    recovered = {"called": 0}
+    eng = catalog_engine.CatalogEngine()
+    eng.attach_store(_BrokenStore(), recovery_cb=lambda: recovered.__setitem__("called", recovered["called"] + 1))
+
+    res = eng.query(limit=10)
+    assert recovered["called"] == 1
+    assert res["total"] == 1
+    assert res["items"][0]["name"] == "SN2026amtm"
+
+
+def test_durable_queue_startup_purge_caps_flooded_backlog(tmp_path: Path) -> None:
+    """A flooded queue (>1000 rows from bots/crawlers) must be trimmed on startup."""
+    from ingest.durable_enrich_queue import DurableEnrichmentQueue
+
+    db = tmp_path / "enrich_queue.db"
+    # Pre-seed 1500 rows directly (800 historical pre-2025 + 700 recent 2026)
+    q0 = DurableEnrichmentQueue(db=db)
+    now = time.time()
+    rows = []
+    for i in range(800):
+        rows.append((f"SN2015a{i:04d}", 1, 1, "queued", 0, 3, 0, 0.0, 0.0, now - i, now - i, None))
+    for i in range(700):
+        rows.append((f"SN2026b{i:04d}", 1, 1, "queued", 0, 3, 0, 0.0, 0.0, now - i, now - i, None))
+    with q0._conn:
+        q0._conn.executemany(
+            "INSERT INTO enrich_jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+    q0.stop()
+
+    q1 = DurableEnrichmentQueue(db=db)
+    try:
+        st = q1.stats()
+        assert st["pending_total"] == 500
+        # Zero pre-2025 rows remain
+        pre = q1._conn.execute(
+            "SELECT COUNT(*) FROM enrich_jobs WHERE name LIKE 'SN2015%'"
+        ).fetchone()[0]
+        assert pre == 0
+    finally:
+        q1.stop()

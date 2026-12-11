@@ -29,10 +29,102 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
+
+# Process-wide coordination keyed by normalized db path so multiple CatalogStore
+# instances (e.g. serve/server.py + ingest/catalog_publish.py) never race on
+# catalog.db mutations, and every HTTP worker thread drops stale read handles
+# whenever any thread rebuilds or upserts the database.
+_DB_STATE_LOCK = threading.Lock()
+_DB_MUTEXES: dict[str, threading.RLock] = {}
+_DB_GENERATIONS: dict[str, int] = {}
+
+
+def _db_key(path: Path) -> str:
+    return os.path.abspath(str(path))
+
+
+def _bump_db_generation(path: Path) -> int:
+    key = _db_key(path)
+    with _DB_STATE_LOCK:
+        gen = _DB_GENERATIONS.get(key, 0) + 1
+        _DB_GENERATIONS[key] = gen
+        return gen
+
+
+def _current_db_generation(path: Path) -> int:
+    key = _db_key(path)
+    with _DB_STATE_LOCK:
+        return _DB_GENERATIONS.get(key, 0)
+
+
+@contextmanager
+def catalog_db_lock(db_path: Path) -> Iterator[None]:
+    """Serialize mutations to ``db_path`` across threads AND processes.
+
+    Prevents ``build()`` (``os.replace``) from racing with ``upsert_catalog_items()``
+    or ``reconcile_catalog_store._record_discrepancy()`` across distinct
+    ``CatalogStore`` instances or subprocesses.
+    """
+    key = _db_key(db_path)
+    with _DB_STATE_LOCK:
+        mtx = _DB_MUTEXES.get(key)
+        if mtx is None:
+            mtx = threading.RLock()
+            _DB_MUTEXES[key] = mtx
+    lock_file = Path(str(db_path) + ".lock")
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with mtx:
+        fh = None
+        locked = False
+        try:
+            import fcntl
+
+            fh = open(lock_file, "a+", encoding="utf-8")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        except Exception:
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                fh = None
+        try:
+            yield
+        finally:
+            if fh is not None:
+                if locked:
+                    try:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+
+
+def _unlink_sqlite_sidecars(db_path: Path) -> None:
+    """Remove leftover -wal/-shm/-journal sidecars before swapping a DB file.
+
+    Leaving a WAL file from a previous database next to a freshly ``os.replace``d
+    database causes SQLite to splice old B-tree frames onto the new database,
+    corrupting it with ``database disk image is malformed``.
+    """
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = Path(str(db_path) + suffix)
+        if side.exists():
+            try:
+                side.unlink()
+            except OSError:
+                pass
 
 # Columns kept as real SQL columns so filtering/sorting happens in SQLite rather
 # than in a Python list comprehension over 110k dicts.
@@ -368,23 +460,43 @@ class CatalogStore:
         self._build_lock = threading.Lock()
         self._ready = False
         self._sources: tuple[tuple[str, int, int], ...] = ()
+        self._sources_gen: int = -1
 
     # -- connections -----------------------------------------------------
 
     def _conn(self) -> sqlite3.Connection:
+        cur_gen = _current_db_generation(self.db_path)
+        try:
+            cur_ino = self.db_path.stat().st_ino
+        except OSError:
+            cur_ino = None
         conn = getattr(self._local, "conn", None)
-        if conn is None:
-            conn = sqlite3.connect(
-                f"file:{self.db_path}?mode=ro",
-                uri=True,
-                timeout=10.0,
-                check_same_thread=False,
-            )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("PRAGMA cache_size=-8192")  # 8 MB page cache per thread
-            conn.execute("PRAGMA temp_store=MEMORY")
-            self._local.conn = conn
+        if (
+            conn is not None
+            and getattr(self._local, "gen", -1) == cur_gen
+            and getattr(self._local, "ino", None) == cur_ino
+        ):
+            return conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+            self._local.has_fts = None
+        conn = sqlite3.connect(
+            f"file:{self.db_path}?mode=ro",
+            uri=True,
+            timeout=10.0,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA cache_size=-8192")  # 8 MB page cache per thread
+        conn.execute("PRAGMA temp_store=MEMORY")
+        self._local.conn = conn
+        self._local.gen = cur_gen
+        self._local.ino = cur_ino
         return conn
 
     def close(self) -> None:
@@ -395,17 +507,41 @@ class CatalogStore:
             except Exception:
                 pass
             self._local.conn = None
+            self._local.has_fts = None
+            self._local.gen = -1
+            self._local.ino = None
 
     # -- build -----------------------------------------------------------
+
+    def _reload_sources_from_meta(self) -> None:
+        """Refresh ``_sources`` from ``meta.sources`` after another instance upserted."""
+        if not self.db_path.is_file():
+            return
+        try:
+            row = self._conn().execute(
+                "SELECT value FROM meta WHERE key = 'sources'"
+            ).fetchone()
+            if row and row["value"]:
+                self._sources = tuple(
+                    (str(t[0]), int(t[1]), int(t[2])) for t in json.loads(row["value"])
+                )
+            self._sources_gen = _current_db_generation(self.db_path)
+        except (sqlite3.Error, ValueError, TypeError, IndexError):
+            pass
 
     def load_existing(self) -> bool:
         """Adopt an index left by a previous run without rebuilding it.
 
         A container restart should serve lookups immediately instead of paying a
-        multi-second build. The schema version and event count are checked so a
-        stale or incompatible database falls through to a real build.
+        multi-second build. The schema version, journal mode, and table scans are
+        checked so a stale, WAL-contaminated, or corrupt database falls through
+        to a clean rebuild.
         """
         if not self.db_path.is_file():
+            return False
+        # Reject databases left with stale WAL sidecars (historical source of
+        # os.replace page-splice corruption).
+        if Path(str(self.db_path) + "-wal").exists():
             return False
         try:
             conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5.0)
@@ -415,9 +551,12 @@ class CatalogStore:
                     str(r["key"]): str(r["value"])
                     for r in conn.execute("SELECT key, value FROM meta").fetchall()
                 }
-                # Verify table scan and collation sort do not hit corrupt pages.
+                # Verify events/keys/sort indexes do not hit corrupt B-tree pages.
+                conn.execute("SELECT COUNT(*) FROM events").fetchone()
+                conn.execute("SELECT name FROM events ORDER BY sort_date DESC, name ASC LIMIT 5").fetchall()
                 conn.execute("SELECT name FROM events WHERE search_blob LIKE '%1987a%' LIMIT 1").fetchone()
                 conn.execute("SELECT name FROM events ORDER BY name COLLATE NOCASE ASC LIMIT 1").fetchone()
+                conn.execute("SELECT name FROM keys LIMIT 1").fetchone()
             finally:
                 conn.close()
         except sqlite3.Error:
@@ -441,6 +580,7 @@ class CatalogStore:
                 )
             except (ValueError, TypeError, IndexError):
                 self._sources = ()
+        self._sources_gen = _current_db_generation(self.db_path)
         self._ready = True
         return True
 
@@ -458,178 +598,186 @@ class CatalogStore:
     def is_stale(self, sources: Iterable[Path]) -> bool:
         if not self._ready or not self.db_path.is_file():
             return True
+        if self._sources_gen != _current_db_generation(self.db_path):
+            self._reload_sources_from_meta()
         return self._fingerprint(sources) != self._sources
 
     def build(self, sources: Iterable[Path], force: bool = False) -> bool:
         """(Re)build the index from catalog JSON array sources. Returns True if rebuilt."""
         sources = [Path(p) for p in sources]
-        with self._build_lock:
-            fingerprint = self._fingerprint(sources)
-            if not force and self._ready and self.db_path.is_file() and fingerprint == self._sources:
-                return False
+        with catalog_db_lock(self.db_path):
+            with self._build_lock:
+                fingerprint = self._fingerprint(sources)
+                if not force and self._ready and self.db_path.is_file() and fingerprint == self._sources:
+                    return False
 
-            tmp = self.db_path.with_name(f".{self.db_path.name}.building.{os.getpid()}")
-            for suffix in ("", "-wal", "-shm"):
-                p = Path(str(tmp) + suffix)
-                if p.exists():
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
-
-            t0 = time.time()
-            count = 0
-            conn = sqlite3.connect(str(tmp), timeout=30.0)
-            try:
-                conn.execute("PRAGMA journal_mode=OFF")
-                conn.execute("PRAGMA synchronous=OFF")
-                conn.execute("PRAGMA temp_store=MEMORY")
-                conn.executescript(_CREATE_SQL)
-                fts_enabled = False
-                try:
-                    conn.executescript(_CREATE_FTS_SQL)
-                    fts_enabled = True
-                except sqlite3.Error:
-                    fts_enabled = False
-
-                # Source merge policy (not naive first/last wins):
-                #   primary catalog   → seed
-                #   recent-catalog    → insert/update names absent from primary
-                #                      (TNS stubs refresh photo_count after enrich,
-                #                      but must not overwrite historical primary rows)
-                #   published-updates → always replace (enriched event JSON wins)
-                # First-wins across all sources previously let recent stubs
-                # (photolink=1) permanently shadow published-updates on rebuild.
-                by_name: dict[str, tuple] = {}
-                primary_names: set[str] = set()
-
-                def _src_kind(path: Path) -> str:
-                    n = path.name.lower()
-                    if "published-updates" in n:
-                        return "published"
-                    if "recent-catalog" in n:
-                        return "recent"
-                    return "primary"
-
-                for src in sources:
-                    if not src.is_file():
-                        continue
-                    kind = _src_kind(src)
-                    for item in _iter_json_array(src):
-                        row = _row_from_catalog_item(item) if isinstance(item, dict) else None
-                        if row is None:
-                            continue
-                        name = row[0]
-                        if kind == "published":
-                            by_name[name] = row
-                        elif kind == "recent":
-                            if name not in primary_names:
-                                by_name[name] = row
-                        else:
-                            if name not in by_name:
-                                by_name[name] = row
-                                primary_names.add(name)
-
-                pending_events: list[tuple] = []
-                pending_keys: list[tuple] = []
-                key_len_rows: list[tuple] = []
-                pending_trigrams: list[tuple] = []
-
-                def _flush() -> None:
-                    if pending_events:
-                        conn.executemany(
-                            "INSERT OR REPLACE INTO events VALUES "
-                            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            pending_events,
-                        )
-                        pending_events.clear()
-                    if pending_keys:
-                        conn.executemany(
-                            "INSERT OR IGNORE INTO keys VALUES (?,?)",
-                            pending_keys,
-                        )
-                        pending_keys.clear()
-                    if key_len_rows:
-                        conn.executemany(
-                            "INSERT OR IGNORE INTO key_lengths VALUES (?,?,?)",
-                            key_len_rows,
-                        )
-                        key_len_rows.clear()
-                    if pending_trigrams:
+                tmp = self.db_path.with_name(f".{self.db_path.name}.building.{os.getpid()}.{threading.get_ident()}")
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    p = Path(str(tmp) + suffix)
+                    if p.exists():
                         try:
-                            conn.executemany(
-                                "INSERT INTO key_trigrams (key, name) VALUES (?,?)",
-                                pending_trigrams,
-                            )
-                        except sqlite3.Error:
+                            p.unlink()
+                        except OSError:
                             pass
-                        pending_trigrams.clear()
+
+                t0 = time.time()
+                count = 0
+                conn = sqlite3.connect(str(tmp), timeout=30.0)
+                try:
+                    conn.execute("PRAGMA journal_mode=OFF")
+                    conn.execute("PRAGMA synchronous=OFF")
+                    conn.execute("PRAGMA temp_store=MEMORY")
+                    conn.executescript(_CREATE_SQL)
+                    fts_enabled = False
+                    try:
+                        conn.executescript(_CREATE_FTS_SQL)
+                        fts_enabled = True
+                    except sqlite3.Error:
+                        fts_enabled = False
+
+                    # Source merge policy (not naive first/last wins):
+                    #   primary catalog   → seed
+                    #   recent-catalog    → insert/update names absent from primary
+                    #                      (TNS stubs refresh photo_count after enrich,
+                    #                      but must not overwrite historical primary rows)
+                    #   published-updates → always replace (enriched event JSON wins)
+                    # First-wins across all sources previously let recent stubs
+                    # (photolink=1) permanently shadow published-updates on rebuild.
+                    by_name: dict[str, tuple] = {}
+                    primary_names: set[str] = set()
+
+                    def _src_kind(path: Path) -> str:
+                        n = path.name.lower()
+                        if "published-updates" in n:
+                            return "published"
+                        if "recent-catalog" in n:
+                            return "recent"
+                        return "primary"
+
+                    for src in sources:
+                        if not src.is_file():
+                            continue
+                        kind = _src_kind(src)
+                        for item in _iter_json_array(src):
+                            row = _row_from_catalog_item(item) if isinstance(item, dict) else None
+                            if row is None:
+                                continue
+                            name = row[0]
+                            if kind == "published":
+                                by_name[name] = row
+                            elif kind == "recent":
+                                if name not in primary_names:
+                                    by_name[name] = row
+                            else:
+                                if name not in by_name:
+                                    by_name[name] = row
+                                    primary_names.add(name)
+
+                    pending_events: list[tuple] = []
+                    pending_keys: list[tuple] = []
+                    key_len_rows: list[tuple] = []
+                    pending_trigrams: list[tuple] = []
+
+                    def _flush() -> None:
+                        if pending_events:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO events VALUES "
+                                "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                pending_events,
+                            )
+                            pending_events.clear()
+                        if pending_keys:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO keys VALUES (?,?)",
+                                pending_keys,
+                            )
+                            pending_keys.clear()
+                        if key_len_rows:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO key_lengths VALUES (?,?,?)",
+                                key_len_rows,
+                            )
+                            key_len_rows.clear()
+                        if pending_trigrams:
+                            try:
+                                conn.executemany(
+                                    "INSERT INTO key_trigrams (key, name) VALUES (?,?)",
+                                    pending_trigrams,
+                                )
+                            except sqlite3.Error:
+                                pass
+                            pending_trigrams.clear()
+                        conn.commit()
+
+                    for name, row in by_name.items():
+                        pending_events.append(row)
+
+                        key_rows = set()
+                        for k in (
+                            _norm_key(name),
+                            _norm_key(name).replace(" ", ""),
+                        ):
+                            if k:
+                                key_rows.add((k, name))
+                        for alias in json.loads(row[1]):
+                            ak = _norm_key(alias)
+                            if ak:
+                                key_rows.add((ak, name))
+                                key_rows.add((ak.replace(" ", ""), name))
+                        pending_keys.extend(sorted(key_rows))
+                        for k, n in key_rows:
+                            key_len_rows.append((k, n, len(k)))
+                            if fts_enabled and len(k) >= 3:
+                                pending_trigrams.append((k, n))
+
+                        count += 1
+                        if len(pending_events) >= 2000:
+                            _flush()
+
+                    _flush()
+
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)",
+                        (str(_SCHEMA_VERSION),),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
+                        (str(int(time.time())),),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('event_count', ?)",
+                        (str(count),),
+                    )
+                    # Persist the source fingerprint so a restart can prove the index is
+                    # still current instead of rebuilding unconditionally. JSON keeps it
+                    # readable and stable across runs.
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('sources', ?)",
+                        (json.dumps([list(t) for t in fingerprint]),),
+                    )
                     conn.commit()
+                    conn.execute("PRAGMA optimize")
+                    conn.execute("PRAGMA journal_mode=DELETE")
+                    conn.commit()
+                finally:
+                    conn.close()
 
-                for name, row in by_name.items():
-                    pending_events.append(row)
+                # Remove any stale sidecars BEFORE atomic swap so SQLite can never
+                # replay old WAL frames onto the newly built B-tree.
+                _unlink_sqlite_sidecars(self.db_path)
+                os.replace(tmp, self.db_path)
+                _unlink_sqlite_sidecars(self.db_path)
 
-                    key_rows = set()
-                    for k in (
-                        _norm_key(name),
-                        _norm_key(name).replace(" ", ""),
-                    ):
-                        if k:
-                            key_rows.add((k, name))
-                    for alias in json.loads(row[1]):
-                        ak = _norm_key(alias)
-                        if ak:
-                            key_rows.add((ak, name))
-                            key_rows.add((ak.replace(" ", ""), name))
-                    pending_keys.extend(sorted(key_rows))
-                    for k, n in key_rows:
-                        key_len_rows.append((k, n, len(k)))
-                        if fts_enabled and len(k) >= 3:
-                            pending_trigrams.append((k, n))
-
-                    count += 1
-                    if len(pending_events) >= 2000:
-                        _flush()
-
-                _flush()
-
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)",
-                    (str(_SCHEMA_VERSION),),
+                self._sources = fingerprint
+                self._ready = True
+                self._sources_gen = _bump_db_generation(self.db_path)
+                self.close()  # drop this thread's old read handle
+                print(
+                    f"[CatalogStore] indexed {count} events in {time.time() - t0:.2f}s "
+                    f"({self.db_path.stat().st_size / 1e6:.1f} MB) -> {self.db_path}",
+                    flush=True,
                 )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
-                    (str(int(time.time())),),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta VALUES ('event_count', ?)",
-                    (str(count),),
-                )
-                # Persist the source fingerprint so a restart can prove the index is
-                # still current instead of rebuilding unconditionally. JSON keeps it
-                # readable and stable across runs.
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta VALUES ('sources', ?)",
-                    (json.dumps([list(t) for t in fingerprint]),),
-                )
-                conn.commit()
-                conn.execute("PRAGMA optimize")
-                conn.commit()
-            finally:
-                conn.close()
-
-            # Atomic swap. -wal/-shm belong to the temp db and are gone after close.
-            os.replace(tmp, self.db_path)
-
-            self._sources = fingerprint
-            self._ready = True
-            self.close()  # drop this thread's old read handle
-            print(
-                f"[CatalogStore] indexed {count} events in {time.time() - t0:.2f}s "
-                f"({self.db_path.stat().st_size / 1e6:.1f} MB) -> {self.db_path}",
-                flush=True,
-            )
-            return True
+                return True
 
     # -- lookups ---------------------------------------------------------
 
@@ -849,24 +997,39 @@ class CatalogStore:
         else:
             order_sql = f"sort_date {direction}"
 
-        try:
-            conn = self._conn()
-            total = conn.execute(
-                f"SELECT COUNT(*) AS n FROM events{where_sql}", params
-            ).fetchone()
-            total_n = int(total["n"]) if total else 0
-            pages = max(1, -(-total_n // limit))
-            page = min(page, pages)
-            offset = (page - 1) * limit
-            rows = conn.execute(
-                f"SELECT * FROM events{where_sql} ORDER BY {order_sql} "
-                f"LIMIT ? OFFSET ?",
-                params + [limit, offset],
-            ).fetchall()
-        except sqlite3.Error as exc:
-            print(f"[CatalogStore] query failed: {exc}", flush=True)
-            self.close()
-            raise
+        last_exc: sqlite3.Error | None = None
+        for attempt in range(2):
+            try:
+                conn = self._conn()
+                total = conn.execute(
+                    f"SELECT COUNT(*) AS n FROM events{where_sql}", params
+                ).fetchone()
+                total_n = int(total["n"]) if total else 0
+                pages = max(1, -(-total_n // limit))
+                page = min(page, pages)
+                offset = (page - 1) * limit
+                rows = conn.execute(
+                    f"SELECT * FROM events{where_sql} ORDER BY {order_sql} "
+                    f"LIMIT ? OFFSET ?",
+                    params + [limit, offset],
+                ).fetchall()
+                last_exc = None
+                break
+            except sqlite3.Error as exc:
+                last_exc = exc
+                self.close()
+                msg = str(exc).lower()
+                if "malformed" in msg or "corrupt" in msg or "not a database" in msg:
+                    print(f"[CatalogStore] corrupt DB detected during query: {exc}", flush=True)
+                    self._ready = False
+                    _bump_db_generation(self.db_path)
+                    raise
+                if attempt == 0:
+                    time.sleep(0.05)
+                    continue
+        if last_exc is not None:
+            print(f"[CatalogStore] query failed: {last_exc}", flush=True)
+            raise last_exc
 
         items = []
         for row in rows:
@@ -939,8 +1102,10 @@ class CatalogStore:
     def upsert_catalog_items(self, items: Iterable[dict[str, Any]]) -> int:
         """Incrementally replace catalog rows without a full 110k rebuild.
 
-        Opens a short-lived read-write connection (WAL). Thread-local read
-        handles are dropped afterward so the next lookup sees new rows.
+        Uses rollback journal mode (``DELETE``, never ``WAL``) under the shared
+        ``catalog_db_lock`` so ``build()`` (``os.replace``) can never race with
+        stale ``-wal``/``-shm`` files. Bumps the process-wide DB generation so
+        every HTTP worker thread refreshes its read handle automatically.
         Idempotent: re-upserting the same items yields the same rows.
         """
         rows_in: list[tuple] = []
@@ -953,86 +1118,119 @@ class CatalogStore:
         if not rows_in:
             return 0
 
-        with self._build_lock:
-            if not self.db_path.is_file():
-                # No base index yet — caller should build() first.
-                return 0
-            conn = sqlite3.connect(str(self.db_path), timeout=60.0)
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
-                fts_enabled = False
+        with catalog_db_lock(self.db_path):
+            with self._build_lock:
+                if not self.db_path.is_file():
+                    # No base index yet — caller should build() first.
+                    return 0
+                conn = sqlite3.connect(str(self.db_path), timeout=60.0)
                 try:
-                    conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='key_trigrams'"
-                    ).fetchone()
-                    fts_enabled = True
-                except sqlite3.Error:
+                    conn.execute("PRAGMA journal_mode=DELETE")
+                    conn.execute("PRAGMA synchronous=NORMAL")
                     fts_enabled = False
+                    try:
+                        fts_row = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='key_trigrams'"
+                        ).fetchone()
+                        fts_enabled = fts_row is not None
+                    except sqlite3.Error:
+                        fts_enabled = False
 
-                for row in rows_in:
-                    name = row[0]
-                    conn.execute("DELETE FROM keys WHERE name = ?", (name,))
-                    conn.execute("DELETE FROM key_lengths WHERE name = ?", (name,))
-                    if fts_enabled:
-                        try:
-                            conn.execute("DELETE FROM key_trigrams WHERE name = ?", (name,))
-                        except sqlite3.Error:
-                            pass
-                    conn.execute(
-                        "INSERT OR REPLACE INTO events VALUES "
-                        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        row,
-                    )
-                    key_rows: set[tuple[str, str]] = set()
-                    for k in (_norm_key(name), _norm_key(name).replace(" ", "")):
-                        if k:
-                            key_rows.add((k, name))
-                    for alias in json.loads(row[1]):
-                        ak = _norm_key(alias)
-                        if ak:
-                            key_rows.add((ak, name))
-                            key_rows.add((ak.replace(" ", ""), name))
-                    for k, n in sorted(key_rows):
-                        conn.execute(
-                            "INSERT OR REPLACE INTO keys(key, name) VALUES (?,?)", (k, n)
-                        )
-                        conn.execute(
-                            "INSERT OR REPLACE INTO key_lengths(key, name, length) "
-                            "VALUES (?,?,?)",
-                            (k, n, len(k)),
-                        )
-                        if fts_enabled and len(k) >= 3:
+                    for row in rows_in:
+                        name = row[0]
+                        conn.execute("DELETE FROM keys WHERE name = ?", (name,))
+                        conn.execute("DELETE FROM key_lengths WHERE name = ?", (name,))
+                        if fts_enabled:
                             try:
-                                conn.execute(
-                                    "INSERT INTO key_trigrams(key, name) VALUES (?,?)",
-                                    (k, n),
-                                )
+                                conn.execute("DELETE FROM key_trigrams WHERE name = ?", (name,))
                             except sqlite3.Error:
                                 pass
+                        conn.execute(
+                            "INSERT OR REPLACE INTO events VALUES "
+                            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            row,
+                        )
+                        key_rows: set[tuple[str, str]] = set()
+                        for k in (_norm_key(name), _norm_key(name).replace(" ", "")):
+                            if k:
+                                key_rows.add((k, name))
+                        for alias in json.loads(row[1]):
+                            ak = _norm_key(alias)
+                            if ak:
+                                key_rows.add((ak, name))
+                                key_rows.add((ak.replace(" ", ""), name))
+                        for k, n in sorted(key_rows):
+                            conn.execute(
+                                "INSERT OR REPLACE INTO keys(key, name) VALUES (?,?)", (k, n)
+                            )
+                            conn.execute(
+                                "INSERT OR REPLACE INTO key_lengths(key, name, length) "
+                                "VALUES (?,?,?)",
+                                (k, n, len(k)),
+                            )
+                            if fts_enabled and len(k) >= 3:
+                                try:
+                                    conn.execute(
+                                        "INSERT INTO key_trigrams(key, name) VALUES (?,?)",
+                                        (k, n),
+                                    )
+                                except sqlite3.Error:
+                                    pass
 
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta VALUES ('overlay_mtime', ?)",
-                    (str(time.time()),),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
-                    (str(int(time.time())),),
-                )
-                # Keep event_count as max(existing, distinct names) — upserts
-                # of existing rows must not inflate the counter.
-                try:
-                    n = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
                     conn.execute(
-                        "INSERT OR REPLACE INTO meta VALUES ('event_count', ?)",
-                        (str(int(n)),),
+                        "INSERT OR REPLACE INTO meta VALUES ('overlay_mtime', ?)",
+                        (str(time.time()),),
                     )
-                except sqlite3.Error:
-                    pass
-                conn.commit()
-            finally:
-                conn.close()
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
+                        (str(int(time.time())),),
+                    )
+                    # Keep event_count as max(existing, distinct names) — upserts
+                    # of existing rows must not inflate the counter.
+                    try:
+                        n = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta VALUES ('event_count', ?)",
+                            (str(int(n)),),
+                        )
+                    except sqlite3.Error:
+                        pass
+                    # Refresh stored fingerprints for overlay files already tracked
+                    # in meta.sources so an incremental upsert does not immediately
+                    # trigger a redundant 110k full rebuild on the next request.
+                    try:
+                        src_row = conn.execute(
+                            "SELECT value FROM meta WHERE key = 'sources'"
+                        ).fetchone()
+                        if src_row and src_row[0]:
+                            parsed = json.loads(src_row[0])
+                            updated_sources = []
+                            for entry in parsed:
+                                sp = Path(str(entry[0]))
+                                low = sp.name.lower()
+                                if ("recent-catalog" in low or "published-updates" in low) and sp.is_file():
+                                    try:
+                                        st = sp.stat()
+                                        updated_sources.append([str(sp), st.st_mtime_ns, st.st_size])
+                                        continue
+                                    except OSError:
+                                        pass
+                                updated_sources.append(entry)
+                            updated_sources.sort(key=lambda t: str(t[0]))
+                            conn.execute(
+                                "INSERT OR REPLACE INTO meta VALUES ('sources', ?)",
+                                (json.dumps(updated_sources),),
+                            )
+                            self._sources = tuple(
+                                (str(t[0]), int(t[1]), int(t[2])) for t in updated_sources
+                            )
+                    except Exception:
+                        pass
+                    conn.commit()
+                finally:
+                    conn.close()
 
-            self._ready = True
-            self.close()  # force readers to reopen
-            return len(rows_in)
+                self._ready = True
+                self._sources_gen = _bump_db_generation(self.db_path)
+                self.close()  # force readers to reopen
+                return len(rows_in)
