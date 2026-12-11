@@ -39,6 +39,8 @@ CACHE_DIR = Path("ingest/cache/fink")
 LSST_CACHE_DIR = CACHE_DIR / "lsst"
 LSST_CONE_CACHE_DIR = CACHE_DIR / "lsst_cones"
 ZTF_CACHE_DIR = CACHE_DIR / "ztf"
+ZTF_CONE_CACHE_DIR = CACHE_DIR / "ztf_cones"
+TNS_RESOLVER_CACHE_DIR = CACHE_DIR / "tns_resolver"
 
 _ZTF_FID_TO_BAND = {1: "g", 2: "r", 3: "i"}
 _LN10_FACTOR = 2.5 / math.log(10.0)  # 1.0857362047581294
@@ -370,3 +372,134 @@ def convert_fink_ztf_to_astrocats_photometry(
 
     photometry.sort(key=lambda x: float(x.get("time", 0)))
     return photometry
+
+
+def find_fink_ztf_object_by_coords(
+    ra_deg: float,
+    dec_deg: float,
+    radius_arcsec: float = 6.0,
+    timeout: int = 8,
+    use_cache: bool = True,
+    max_cache_age: Optional[int] = 86400,
+) -> Optional[str]:
+    """Query Fink ZTF conesearch to find a ZTF OID near (ra, dec) when ALeRCE misses it."""
+    if ra_deg is None or dec_deg is None or dec_deg < -32.0:
+        return None
+
+    coord_key = f"{ra_deg:.5f}_{dec_deg:.5f}_{radius_arcsec:.1f}"
+    cache_file = ZTF_CONE_CACHE_DIR / f"{coord_key}.json"
+    if use_cache:
+        cached = _read_cache(cache_file, max_cache_age)
+        if isinstance(cached, dict) and "objectId" in cached:
+            return cached.get("objectId")
+
+    qs = urllib.parse.urlencode({
+        "ra": f"{ra_deg:.6f}",
+        "dec": f"{dec_deg:.6f}",
+        "radius": f"{radius_arcsec:.1f}",
+        "output-format": "json",
+    })
+    url = f"{_fink_ztf_base()}/conesearch?{qs}"
+    data = _http_get_json(url, timeout=timeout)
+    oid: Optional[str] = None
+    if isinstance(data, list) and data:
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            cand = str(row.get("i:objectId") or row.get("objectId") or "").strip()
+            if cand.startswith("ZTF") and len(cand) >= 12:
+                oid = cand
+                break
+    if use_cache and data is not None:
+        _write_cache(cache_file, {"objectId": oid})
+    return oid
+
+
+def extract_fink_ztf_crossmatch(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Extract Mangrove host galaxy / distance and TNS classification from Fink ZTF rows."""
+    out: Dict[str, Any] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        hl = str(row.get("d:mangrove_HyperLEDA_name") or "").strip()
+        twomass = str(row.get("d:mangrove_2MASS_name") or "").strip()
+        if not out.get("host"):
+            if hl and hl.lower() not in ("none", "nan", "null", "fail"):
+                out["host"] = hl
+            elif twomass and twomass.lower() not in ("none", "nan", "null", "fail"):
+                out["host"] = f"2MASX J{twomass}" if not twomass.upper().startswith("2MAS") else twomass
+        if "lumdist" not in out:
+            ld = row.get("d:mangrove_lum_dist")
+            try:
+                if ld is not None and str(ld).lower() not in ("none", "nan", "null", ""):
+                    if float(ld) > 0:
+                        out["lumdist"] = round(float(ld), 2)
+            except (TypeError, ValueError):
+                pass
+        if not out.get("tns_type"):
+            tns_val = str(row.get("d:tns") or "").strip()
+            if tns_val and tns_val.lower() not in ("none", "nan", "null", "fail"):
+                out["tns_type"] = tns_val
+        if out.get("host") and "lumdist" in out:
+            break
+    return out
+
+
+def resolve_tns_via_fink(
+    object_name: str,
+    timeout: int = 8,
+    use_cache: bool = True,
+    max_cache_age: Optional[int] = 86400,
+) -> Optional[Dict[str, str]]:
+    """Query Fink's public TNS mirror (``/api/v1/resolver?resolver=tns``).
+
+    Works without a TNS API key and without datacenter-IP 403 blocks, returning
+    official TNS ``type``, ``redshift``, ``internalname`` (ZTF/LSST/ATLAS/GOTO),
+    and ``discoverydate`` when present in Fink's TNS catalog.
+    """
+    raw = str(object_name or "").strip()
+    if not raw:
+        return None
+    bare = raw[2:].strip() if raw.upper().startswith(("SN", "AT")) else raw
+    bare = bare.lstrip()
+    if not bare:
+        return None
+
+    cache_file = TNS_RESOLVER_CACHE_DIR / f"{bare}.json"
+    if use_cache:
+        cached = _read_cache(cache_file, max_cache_age)
+        if isinstance(cached, dict):
+            return cached if cached.get("found") else None
+
+    candidates = [f"SN {bare}", f"AT {bare}"] if raw.upper().startswith("SN") else [f"AT {bare}", f"SN {bare}"]
+    hit: Optional[Dict[str, Any]] = None
+    for cand in candidates:
+        qs = urllib.parse.urlencode({"resolver": "tns", "name": cand, "output-format": "json"})
+        url = f"{_fink_ztf_base()}/resolver?{qs}"
+        data = _http_get_json(url, timeout=timeout)
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            hit = data[0]
+            break
+
+    if not hit:
+        if use_cache:
+            _write_cache(cache_file, {"found": False})
+        return None
+
+    out: Dict[str, str] = {"found": "1"}
+    for src_k, dst_k in (
+        ("d:fullname", "fullname"),
+        ("d:type", "type"),
+        ("d:redshift", "redshift"),
+        ("d:internalname", "internalname"),
+        ("d:discoverydate", "discoverydate"),
+        ("d:ra", "ra"),
+        ("d:declination", "dec"),
+    ):
+        val = str(hit.get(src_k) or "").strip()
+        if val and val.lower() not in ("nan", "none", "null", "---", "-"):
+            out[dst_k] = val
+
+    if use_cache:
+        _write_cache(cache_file, out)
+    return out

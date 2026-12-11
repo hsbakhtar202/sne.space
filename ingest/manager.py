@@ -17,14 +17,18 @@ from ingest.alerce import (
 )
 from ingest.astronomy import compute_cosmology, compute_peak_magnitudes, fetch_irsa_dust
 from ingest.coordinates import ra_dec_to_deg
+from ingest.arxiv_lit import search_arxiv_papers
 from ingest.fink import (
     convert_fink_lsst_to_astrocats_photometry,
     convert_fink_ztf_to_astrocats_photometry,
     extract_fink_lsst_crossmatch,
+    extract_fink_ztf_crossmatch,
     extract_lsst_dia_object_id,
     find_fink_lsst_object_by_coords,
+    find_fink_ztf_object_by_coords,
     get_fink_lsst_sources,
     get_fink_ztf_lightcurve,
+    resolve_tns_via_fink,
 )
 from ingest.host_resolver import resolve_host_for_coords
 from ingest.tns import build_event_dict, stream_tns_rows
@@ -571,6 +575,35 @@ def enrich_event(
         stale, ttl = is_event_stale(event_data, file_path)
         broker_cache_age = 0 if force else (ttl if ttl > 0 else 86400)
 
+        # Public Fink TNS mirror fallback: works without TNS API keys or
+        # datacenter-IP 403 blocks. Populates missing classification type,
+        # redshift, and internal survey IDs (ZTF/LSST/ATLAS/GOTO) BEFORE
+        # broker photometry runs so newly resolved IDs unlock light curves.
+        if (not event.get("claimedtype") or not event.get("redshift") or not any(
+            str(a).startswith(("ZTF", "LSST")) for a in aliases if a
+        )):
+            try:
+                fink_tns = resolve_tns_via_fink(clean_name, max_cache_age=broker_cache_age)
+                if fink_tns:
+                    fink_tns_src = _get_or_add_source(
+                        event,
+                        name="Fink TNS Mirror",
+                        url="https://fink-portal.org",
+                        secondary=True,
+                    )
+                    if fink_tns.get("type") and not event.get("claimedtype"):
+                        event["claimedtype"] = [{"value": fink_tns["type"], "source": fink_tns_src}]
+                    if fink_tns.get("redshift") and not event.get("redshift"):
+                        event["redshift"] = [{"value": fink_tns["redshift"], "source": fink_tns_src}]
+                    if fink_tns.get("internalname"):
+                        for tok in str(fink_tns["internalname"]).replace(",", " ").split():
+                            tok = tok.strip()
+                            if tok and tok not in aliases:
+                                aliases.append(tok)
+                                event.setdefault("alias", []).append({"value": tok, "source": fink_tns_src})
+            except Exception as exc:
+                logger.debug("Fink TNS mirror lookup failed for %s: %s", clean_name, exc)
+
         # Fetch ALeRCE lightcurve
         if fetch_lightcurve:
             ztf_oid = None
@@ -685,6 +718,15 @@ def enrich_event(
                                 "source": fink_lsst_src,
                             }]
 
+                if not ztf_oid and coords_deg is not None and coords_deg[1] >= -32.0:
+                    fink_ztf_oid = find_fink_ztf_object_by_coords(
+                        coords_deg[0], coords_deg[1], max_cache_age=broker_cache_age
+                    )
+                    if fink_ztf_oid:
+                        ztf_oid = fink_ztf_oid
+                        if not any(a.get("value") == ztf_oid for a in event.get("alias", []) if isinstance(a, dict)):
+                            event.setdefault("alias", []).append({"value": ztf_oid, "source": "Fink ZTF Cone Match"})
+
                 if ztf_oid:
                     fink_ztf_rows = get_fink_ztf_lightcurve(ztf_oid, max_cache_age=broker_cache_age)
                     if fink_ztf_rows:
@@ -709,6 +751,18 @@ def enrich_event(
                         if fink_ztf_photo:
                             event["photometry"].sort(key=lambda x: float(x.get("time", 0)))
                             fink_sources_used.append(f"ztf:{ztf_oid}")
+                        zxm = extract_fink_ztf_crossmatch(fink_ztf_rows)
+                        if zxm.get("host") and not event.get("host"):
+                            event["host"] = [{"value": zxm["host"], "derived": True, "source": fink_ztf_src}]
+                        if zxm.get("lumdist") and not event.get("lumdist"):
+                            event["lumdist"] = [{
+                                "value": str(zxm["lumdist"]),
+                                "derived": True,
+                                "u_value": "Mpc",
+                                "source": fink_ztf_src,
+                            }]
+                        if zxm.get("tns_type") and not event.get("claimedtype"):
+                            event["claimedtype"] = [{"value": zxm["tns_type"], "source": fink_ztf_src}]
 
                 event.setdefault("photometry_ingest", {})["fink"] = {
                     "status": "ok" if fink_sources_used else "empty",
@@ -901,6 +955,20 @@ def enrich_event(
                     if ebv_err:
                         ebv_entry["e_value"] = ebv_err
                     event["ebv"] = [ebv_entry]
+            except Exception:
+                pass
+
+        # Public arXiv astro-ph literature citations for classified supernovae
+        if clean_name.upper().startswith("SN"):
+            try:
+                for paper in search_arxiv_papers(clean_name):
+                    _get_or_add_source(
+                        event,
+                        name=paper["name"],
+                        reference=paper["reference"],
+                        url=paper["url"],
+                        secondary=True,
+                    )
             except Exception:
                 pass
 

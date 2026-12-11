@@ -189,10 +189,25 @@ def scan_and_enqueue(
     src_idx = _source_state_index(db) if db else {}
     outcomes = _event_outcomes(db) if db else {}
 
-    # Candidate set: union of events known to the source log, outcomes, and durable state.
+    # Candidate set: union of events known to the source log, outcomes, durable state,
+    # AND recent-catalog.min.json stubs (so discoveries beyond pull_recent's top-200
+    # deferred cap — e.g. 5–14 day old transients — are never blind-spotted).
     candidates = set(src_idx) | set(outcomes)
     try:
         candidates |= set((publication.load_state().get("events") or {}).keys())
+    except Exception:
+        pass
+    try:
+        from serve.data_paths import resolve_runtime_dir
+
+        rc_path = resolve_runtime_dir() / "recent-catalog.min.json"
+        if rc_path.is_file():
+            raw_rc = json.loads(rc_path.read_text(encoding="utf-8"))
+            if isinstance(raw_rc, list):
+                for item in raw_rc:
+                    nm = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
+                    if nm:
+                        candidates.add(nm)
     except Exception:
         pass
 

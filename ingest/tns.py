@@ -20,10 +20,13 @@ from ingest.fink import (
     convert_fink_lsst_to_astrocats_photometry,
     convert_fink_ztf_to_astrocats_photometry,
     extract_fink_lsst_crossmatch,
+    extract_fink_ztf_crossmatch,
     extract_lsst_dia_object_id,
     find_fink_lsst_object_by_coords,
+    find_fink_ztf_object_by_coords,
     get_fink_lsst_sources,
     get_fink_ztf_lightcurve,
+    resolve_tns_via_fink,
 )
 from ingest.host_resolver import resolve_host_for_coords
 from ingest.tns_spectra import convert_tns_to_astrocats_spectra, is_duplicate_spectrum, search_tns_spectra
@@ -352,11 +355,35 @@ def build_event_dict(
     event["photometry"] = photometry
     event.setdefault("photometry_ingest", {})["alerce"] = alerce_cov
 
-    # Optional Enrichment: Fink Rubin/LSST + ZTF Broker Photometry & Crossmatches
+    # Optional Enrichment: Fink Rubin/LSST + ZTF Broker Photometry, TNS Mirror & Crossmatches
     if use_fink:
         fink_sources_used: List[str] = []
         fink_added = 0
         try:
+            if (not event.get("claimedtype") or not event.get("redshift") or not any(
+                str(a).startswith(("ZTF", "LSST")) for a in alias_list if a
+            )):
+                fink_tns = resolve_tns_via_fink(canonical_name)
+                if fink_tns:
+                    fink_tns_alias = str(source_counter)
+                    sources.append({
+                        "name": "Fink TNS Mirror",
+                        "url": "https://fink-portal.org",
+                        "secondary": True,
+                        "alias": fink_tns_alias,
+                    })
+                    source_counter += 1
+                    if fink_tns.get("type") and not event.get("claimedtype"):
+                        event["claimedtype"] = [{"value": fink_tns["type"], "source": fink_tns_alias}]
+                    if fink_tns.get("redshift") and not event.get("redshift"):
+                        event["redshift"] = [{"value": fink_tns["redshift"], "source": fink_tns_alias}]
+                    if fink_tns.get("internalname"):
+                        for tok in str(fink_tns["internalname"]).replace(",", " ").split():
+                            tok = tok.strip()
+                            if tok and tok not in alias_list:
+                                alias_list.append(tok)
+                                event["alias"].append({"value": tok, "source": fink_tns_alias})
+
             lsst_oid = extract_lsst_dia_object_id(alias_list)
             if not lsst_oid and ra_val is not None and dec_val is not None and dec_val <= 25.0:
                 lsst_oid = find_fink_lsst_object_by_coords(ra_val, dec_val)
@@ -401,6 +428,11 @@ def build_event_dict(
                         break
                 if ztf_for_fink:
                     break
+            if not ztf_for_fink and ra_val is not None and dec_val is not None and dec_val >= -32.0:
+                ztf_for_fink = find_fink_ztf_object_by_coords(ra_val, dec_val)
+                if ztf_for_fink and ztf_for_fink not in alias_list:
+                    alias_list.append(ztf_for_fink)
+                    event["alias"].append({"value": ztf_for_fink, "source": tns_source_alias})
             if ztf_for_fink:
                 fink_ztf_rows = get_fink_ztf_lightcurve(ztf_for_fink)
                 if fink_ztf_rows:
@@ -420,6 +452,18 @@ def build_event_dict(
                     fink_added += max(0, len(photometry) - before)
                     if fink_ztf_photo:
                         fink_sources_used.append(f"ztf:{ztf_for_fink}")
+                    zxm = extract_fink_ztf_crossmatch(fink_ztf_rows)
+                    if zxm.get("host") and not event.get("host"):
+                        event["host"] = [{"value": zxm["host"], "derived": True, "source": fink_ztf_alias}]
+                    if zxm.get("lumdist") and not event.get("lumdist"):
+                        event["lumdist"] = [{
+                            "value": str(zxm["lumdist"]),
+                            "derived": True,
+                            "u_value": "Mpc",
+                            "source": fink_ztf_alias,
+                        }]
+                    if zxm.get("tns_type") and not event.get("claimedtype"):
+                        event["claimedtype"] = [{"value": zxm["tns_type"], "source": fink_ztf_alias}]
 
             event["photometry"] = photometry
             event.setdefault("photometry_ingest", {})["fink"] = {

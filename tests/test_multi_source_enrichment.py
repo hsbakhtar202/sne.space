@@ -115,3 +115,72 @@ def test_mirror_event_to_runtime_persists_enriched_json(monkeypatch, tmp_path: P
     mirrored = rt_dir / "events" / "sne-2025-2029" / "AT2026aljm.json"
     assert mirrored.is_file()
     assert json.loads(mirrored.read_text(encoding="utf-8")) == payload
+
+
+def test_fink_tns_mirror_and_ztf_conesearch_and_crossmatch(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(fink, "TNS_RESOLVER_CACHE_DIR", tmp_path / "tns_res")
+    monkeypatch.setattr(fink, "ZTF_CONE_CACHE_DIR", tmp_path / "ztf_cone")
+
+    def fake_get(url: str, timeout: int = 8):
+        if "/resolver?" in url and "SN+2024ggi" in url:
+            return [{
+                "d:fullname": "SN 2024ggi",
+                "d:type": "SN II",
+                "d:redshift": "0.002435",
+                "d:internalname": "ATLAS24fsk",
+            }]
+        if "/conesearch?" in url:
+            return [{"i:objectId": "ZTF26acjlzou"}]
+        return []
+
+    monkeypatch.setattr(fink, "_http_get_json", fake_get)
+    res = fink.resolve_tns_via_fink("SN2024ggi", use_cache=True)
+    assert res is not None
+    assert res["type"] == "SN II"
+    assert res["redshift"] == "0.002435"
+    assert res["internalname"] == "ATLAS24fsk"
+
+    oid = fink.find_fink_ztf_object_by_coords(40.57, -13.83, use_cache=True)
+    assert oid == "ZTF26acjlzou"
+
+    xm = fink.extract_fink_ztf_crossmatch([{
+        "d:mangrove_HyperLEDA_name": "NGC 1097",
+        "d:mangrove_lum_dist": "16.8",
+        "d:tns": "SN Ia",
+    }])
+    assert xm["host"] == "NGC 1097"
+    assert xm["lumdist"] == 16.8
+    assert xm["tns_type"] == "SN Ia"
+
+
+def test_arxiv_literature_parser(monkeypatch, tmp_path: Path) -> None:
+    from ingest import arxiv_lit
+
+    monkeypatch.setattr(arxiv_lit, "CACHE_DIR", tmp_path / "arxiv")
+    assert arxiv_lit.search_arxiv_papers("AT2026aljm") == []
+
+    sample_xml = """<?xml version='1.0' encoding='UTF-8'?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>http://arxiv.org/abs/2503.01577v1</id>
+        <published>2025-03-03T18:00:00Z</published>
+        <title>SN 2024ggi: a nearby Type II supernova</title>
+        <summary>Observations of SN 2024ggi in NGC 3621.</summary>
+        <author><name>Jane Astronomer</name></author>
+        <author><name>John Observer</name></author>
+        <author><name>Pat Theorist</name></author>
+      </entry>
+    </feed>"""
+
+    class _FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return sample_xml.encode("utf-8")
+
+    monkeypatch.setattr(arxiv_lit.urllib.request, "urlopen", lambda req, timeout=6.0: _FakeResp())
+    papers = arxiv_lit.search_arxiv_papers("SN2024ggi", use_cache=True)
+    assert len(papers) == 1
+    assert papers[0]["arxiv_id"] == "2503.01577"
+    assert papers[0]["url"] == "https://arxiv.org/abs/2503.01577"
+    assert "Astronomer et al. (2025)" in papers[0]["reference"]
