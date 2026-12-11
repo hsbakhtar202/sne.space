@@ -4161,11 +4161,13 @@ class Handler(SimpleHTTPRequestHandler):
                 "revision": _deployed_revision(),
                 "tns_recent": {
                     "state": _TNS_LOOP_STATUS.get("state"),
+                    "source": _TNS_LOOP_STATUS.get("source"),
                     "runs": _TNS_LOOP_STATUS.get("runs"),
                     "successes": _TNS_LOOP_STATUS.get("successes"),
                     "failures": _TNS_LOOP_STATUS.get("failures"),
                     "last_success_at": _TNS_LOOP_STATUS.get("last_success_at"),
                     "last_count": _TNS_LOOP_STATUS.get("last_count"),
+                    "tns_error": _TNS_LOOP_STATUS.get("tns_error"),
                     "last_error": _TNS_LOOP_STATUS.get("last_error"),
                 },
             }
@@ -5353,6 +5355,7 @@ def _catalog_for_table() -> tuple[bytes, bytes] | None:
 
 _TNS_LOOP_STATUS: dict = {
     "state": "starting",
+    "source": "none",
     "runs": 0,
     "successes": 0,
     "failures": 0,
@@ -5360,6 +5363,7 @@ _TNS_LOOP_STATUS: dict = {
     "last_run_finish": None,
     "last_success_at": None,
     "last_count": 0,
+    "tns_error": None,
     "last_error": None,
 }
 
@@ -5381,15 +5385,30 @@ def _recent_tns_loop() -> None:
         _TNS_LOOP_STATUS["runs"] = int(_TNS_LOOP_STATUS.get("runs") or 0) + 1
         _TNS_LOOP_STATUS["last_run_start"] = round(time.time(), 1)
         try:
-            from ingest.pull_recent import pull_recent
+            from ingest.pull_recent import get_last_pull_diagnostics, pull_recent
             count = pull_recent()
-            _write_authoritative_catalog_stats()
-            _invalidate_page_cache()
-            _TNS_LOOP_STATUS["successes"] = int(_TNS_LOOP_STATUS.get("successes") or 0) + 1
-            _TNS_LOOP_STATUS["last_success_at"] = round(time.time(), 1)
+            diag = get_last_pull_diagnostics()
+            _TNS_LOOP_STATUS["source"] = diag.get("source") or "none"
+            _TNS_LOOP_STATUS["tns_error"] = (str(diag["tns_error"])[:300] if diag.get("tns_error") else None)
             _TNS_LOOP_STATUS["last_count"] = int(count or 0)
-            _TNS_LOOP_STATUS["last_error"] = None
-            print(f"TNS recent pull stored {count} classified supernovae", flush=True)
+            if int(count or 0) > 0:
+                _write_authoritative_catalog_stats()
+                _invalidate_page_cache()
+                _TNS_LOOP_STATUS["successes"] = int(_TNS_LOOP_STATUS.get("successes") or 0) + 1
+                _TNS_LOOP_STATUS["last_success_at"] = round(time.time(), 1)
+                _TNS_LOOP_STATUS["last_error"] = None
+                print(
+                    f"TNS recent pull stored {count} supernovae (source={_TNS_LOOP_STATUS['source']})",
+                    flush=True,
+                )
+            else:
+                _TNS_LOOP_STATUS["failures"] = int(_TNS_LOOP_STATUS.get("failures") or 0) + 1
+                err_parts = [p for p in (diag.get("tns_error"), diag.get("fallback_error")) if p]
+                _TNS_LOOP_STATUS["last_error"] = (" | ".join(str(p) for p in err_parts) or "0 rows returned")[:300]
+                print(
+                    f"TNS recent pull returned 0 rows: {_TNS_LOOP_STATUS['last_error']}",
+                    flush=True,
+                )
         except Exception as exc:
             _TNS_LOOP_STATUS["failures"] = int(_TNS_LOOP_STATUS.get("failures") or 0) + 1
             _TNS_LOOP_STATUS["last_error"] = str(exc)[:300]

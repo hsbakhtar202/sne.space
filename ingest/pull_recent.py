@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import os
+import re
 import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -67,6 +70,20 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+_LAST_PULL_DIAG: dict[str, object] = {
+    "source": "none",
+    "tns_error": None,
+    "fallback_error": None,
+    "rows_tns": 0,
+    "rows_fallback": 0,
+}
+
+
+def get_last_pull_diagnostics() -> dict[str, object]:
+    """Return a snapshot of the most recent pull_recent() fetch diagnostics."""
+    return dict(_LAST_PULL_DIAG)
+
+
 def _tns_search_base() -> str:
     """Allow E2E / staging to point TNS search at a fixture mock."""
     return (os.environ.get("SNE_TNS_SEARCH_BASE") or "https://www.wis-tns.org/search").rstrip("?")
@@ -86,15 +103,26 @@ def _fetch_page(url: str) -> list[dict[str, str]]:
         headers={
             "User-Agent": TNS_USER_AGENT,
             "Accept": "text/csv,text/plain,application/xhtml+xml,*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.wis-tns.org/search",
         },
     )
     for attempt in range(4):
         try:
             provider_quota.acquire("tns")
             with urllib.request.urlopen(req, timeout=60) as resp:
+                status = getattr(resp, "status", 200)
+                ctype = resp.headers.get("Content-Type", "")
                 text = resp.read().decode("utf-8", errors="replace")
             provider_quota.record_success("tns")
-            return list(csv.DictReader(io.StringIO(text)))
+            reader = csv.DictReader(io.StringIO(text))
+            fieldnames = list(reader.fieldnames or [])
+            if "Name" not in fieldnames:
+                snippet = re.sub(r"\s+", " ", text[:180]).strip()
+                raise RuntimeError(
+                    f"TNS returned non-CSV (status={status}, ct={ctype}, fields={fieldnames[:4]}): {snippet}"
+                )
+            return list(reader)
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 try:
@@ -105,8 +133,262 @@ def _fetch_page(url: str) -> list[dict[str, str]]:
                 print(f"[TNS Search] Rate limit active. Sleeping {reset_sec:.1f}s for reset...", flush=True)
                 time.sleep(reset_sec)
                 continue
-            raise
-    return []
+            body_snip = ""
+            try:
+                body_snip = re.sub(r"\s+", " ", e.read(160).decode("utf-8", errors="replace")).strip()
+            except Exception:
+                pass
+            raise RuntimeError(f"HTTP {e.code} {e.reason}: {body_snip}" if body_snip else f"HTTP {e.code} {e.reason}") from e
+    raise RuntimeError("TNS search exhausted 429 retries")
+
+
+def _strip_html(raw: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", raw or "")).strip()
+
+
+def _rochester_date_to_ut(raw_date: str) -> str:
+    """Convert Rochester date ('2026/12/10.293' or '2026/12/10') to 'YYYY-MM-DD HH:MM:SS'."""
+    s = (raw_date or "").strip().replace("-", "/")
+    m = re.match(r"^(\d{4})/(\d{1,2})/(\d{1,2})(?:\.(\d+))?", s)
+    if not m:
+        return ""
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    frac = float("0." + m.group(4)) if m.group(4) else 0.0
+    secs = int(round(frac * 86400)) % 86400
+    hh, rem = divmod(secs, 3600)
+    mm, ss = divmod(rem, 60)
+    return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def _infer_reporter_from_aliases(aka: str) -> str:
+    s = (aka or "").upper()
+    for prefix, label in (
+        ("ATLAS", "ATLAS"),
+        ("ZTF", "ZTF"),
+        ("ASASSN", "ASAS-SN"),
+        ("GOTO", "GOTO"),
+        ("MASTER", "MASTER"),
+        ("PS", "Pan-STARRS"),
+        ("GAIA", "GaiaAlerts"),
+        ("LSST", "LSST"),
+        ("SAGUARO", "SAGUARO"),
+        ("BLACKGEM", "BlackGEM"),
+    ):
+        if prefix in s:
+            return label
+    return "TNS"
+
+
+def _normalize_rochester_name_and_type(raw_name: str, raw_type: str) -> tuple[str, str]:
+    nm = raw_name.strip()
+    t = raw_type.strip()
+    if t.lower() in ("unk", "unknown", "n/a", "-", "?", ""):
+        t_clean = ""
+    else:
+        t_clean = t
+    if nm.upper().startswith(("AT", "SN")):
+        prefix = nm[:2].upper()
+        bare = nm[2:].strip()
+    else:
+        bare = nm
+        prefix = "SN" if t_clean else "AT"
+    if t_clean and prefix == "AT":
+        prefix = "SN"
+    # Match TNS Obj. Type conventions ('SN Ia', 'SN II', 'SLSN-I', 'TDE', ...)
+    if t_clean:
+        low = t_clean.lower()
+        if not (low.startswith(("sn ", "slsn", "tde", "lrt", "ilrt", "kilonova", "frb", "agn", "cv"))):
+            t_clean = f"SN {t_clean}"
+    return f"{prefix} {bare}", t_clean
+
+
+def _clean_rochester_mag(raw_mag: str) -> str:
+    s = re.sub(r"[^0-9.]", "", (raw_mag or "").strip())
+    if not s:
+        return ""
+    try:
+        v = float(s)
+        return f"{v:.3f}".rstrip("0").rstrip(".") if 0.0 < v < 35.0 else ""
+    except ValueError:
+        return ""
+
+
+def _parse_rochester_snactive(html_text: str, cutoff_iso: str) -> dict[str, dict[str, str]]:
+    """Parse active classified supernovae from Rochester Astronomy's snactive.html."""
+    out: dict[str, dict[str, str]] = {}
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html_text, flags=re.IGNORECASE | re.DOTALL):
+        if "novae.html" in tr.lower():
+            continue
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.IGNORECASE | re.DOTALL)
+        if len(tds) < 13:
+            continue
+        raw_name = _strip_html(tds[0])
+        if not re.match(r"^(?:AT|SN)?\s*20\d{2}[a-z]{1,5}$", raw_name, flags=re.IGNORECASE):
+            continue
+        host = _strip_html(tds[1])
+        if host.lower() in ("none", "n/a", "anon."):
+            host = ""
+        ra = _strip_html(tds[2])
+        dec = _strip_html(tds[3])
+        raw_type = _strip_html(tds[7])
+        if raw_type.lower() in ("cv", "nova", "egn", "varstar", "lbv", "agn", "qso"):
+            continue
+        z = _strip_html(tds[8])
+        if z.lower() in ("n/a", "none", "-", "?"):
+            z = ""
+        mag = _clean_rochester_mag(_strip_html(tds[9]) or _strip_html(tds[5]))
+        disc_ut = _rochester_date_to_ut(_strip_html(tds[11]) or _strip_html(tds[10]))
+        if not disc_ut or disc_ut[:10] < cutoff_iso:
+            continue
+        disc_by = _strip_html(tds[12])
+        aka = _strip_html(tds[13]) if len(tds) > 13 else ""
+        full_name, obj_type = _normalize_rochester_name_and_type(raw_name, raw_type)
+        out[full_name] = {
+            "Name": full_name,
+            "RA": ra,
+            "DEC": dec,
+            "Obj. Type": obj_type,
+            "Redshift": z,
+            "Host Name": host,
+            "Discovery Date (UT)": disc_ut,
+            "Discovery Mag/Flux": mag,
+            "Discovery Filter": "",
+            "Sender": disc_by or _infer_reporter_from_aliases(aka),
+            "Reporting Group/s": disc_by or _infer_reporter_from_aliases(aka),
+            "Disc. Internal Name": aka,
+            "Discovery Bibcode": "",
+        }
+    return out
+
+
+def _parse_rochester_sndate(html_text: str, cutoff_iso: str, max_rows: int = 250) -> list[dict[str, str]]:
+    """Parse newest-first discoveries from Rochester Astronomy's sndate.html."""
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html_text, flags=re.IGNORECASE | re.DOTALL):
+        if "novae.html" in tr.lower():
+            continue
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.IGNORECASE | re.DOTALL)
+        if len(tds) < 11:
+            continue
+        ra = _strip_html(tds[0])
+        dec = _strip_html(tds[1])
+        disc_ut = _rochester_date_to_ut(_strip_html(tds[2]))
+        if not disc_ut:
+            continue
+        if disc_ut[:10] < cutoff_iso:
+            break  # sndate.html is newest-first
+        host = _strip_html(tds[6])
+        if host.lower() in ("none", "n/a", "anon."):
+            host = ""
+        raw_type = _strip_html(tds[7])
+        if raw_type.lower() in ("cv", "nova", "egn", "varstar", "lbv", "agn", "qso"):
+            continue
+        mag = _clean_rochester_mag(_strip_html(tds[8]) or _strip_html(tds[9]))
+        raw_name = _strip_html(tds[10])
+        if not re.match(r"^(?:AT|SN)?\s*20\d{2}[a-z]{1,5}$", raw_name, flags=re.IGNORECASE):
+            continue
+        aka = _strip_html(tds[11]) if len(tds) > 11 else ""
+        full_name, obj_type = _normalize_rochester_name_and_type(raw_name, raw_type)
+        if full_name in seen:
+            continue
+        seen.add(full_name)
+        reporter = _infer_reporter_from_aliases(aka)
+        rows.append({
+            "Name": full_name,
+            "RA": ra,
+            "DEC": dec,
+            "Obj. Type": obj_type,
+            "Redshift": "",
+            "Host Name": host,
+            "Discovery Date (UT)": disc_ut,
+            "Discovery Mag/Flux": mag,
+            "Discovery Filter": "",
+            "Sender": reporter,
+            "Reporting Group/s": reporter,
+            "Disc. Internal Name": aka,
+            "Discovery Bibcode": "",
+        })
+        if len(rows) >= max_rows:
+            break
+    return rows
+
+
+def fetch_rochester_fallback(days: int = 40, max_rows: int = 250) -> list[dict[str, str]]:
+    """Fallback public TNS mirror (Rochester Astronomy) when wis-tns.org blocks the host IP.
+
+    Streams only the leading 512 KB of ``sndate.html`` (newest-first) and
+    ``snactive.html`` (classified SNe with redshifts/discoverers), returning
+    TNS-compatible row dicts.
+    """
+    from ingest.tns_spectra import TNS_USER_AGENT
+
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+    headers = {"User-Agent": TNS_USER_AGENT, "Accept": "text/html,*/*"}
+
+    active_by_name: dict[str, dict[str, str]] = {}
+    try:
+        req_a = urllib.request.Request("https://www.rochesterastronomy.org/snimages/snactive.html", headers=headers)
+        with urllib.request.urlopen(req_a, timeout=25) as r:
+            active_html = r.read(768 * 1024).decode("utf-8", errors="replace")
+        active_by_name = _parse_rochester_snactive(active_html, cutoff)
+    except Exception as exc:
+        _LAST_PULL_DIAG["fallback_error"] = f"snactive: {exc}"
+        print(f"[Rochester Fallback] snactive failed: {exc}", flush=True)
+
+    date_rows: list[dict[str, str]] = []
+    try:
+        req_d = urllib.request.Request("https://www.rochesterastronomy.org/snimages/sndate.html", headers=headers)
+        with urllib.request.urlopen(req_d, timeout=25) as r:
+            date_html = r.read(768 * 1024).decode("utf-8", errors="replace")
+        date_rows = _parse_rochester_sndate(date_html, cutoff, max_rows=max_rows)
+    except Exception as exc:
+        prev = _LAST_PULL_DIAG.get("fallback_error")
+        _LAST_PULL_DIAG["fallback_error"] = f"{prev}; sndate: {exc}" if prev else f"sndate: {exc}"
+        print(f"[Rochester Fallback] sndate failed: {exc}", flush=True)
+
+    # Merge: enrich date_rows with active metadata (redshift, discoverer, type)
+    merged: dict[str, dict[str, str]] = {}
+    for row in date_rows:
+        bare = row["Name"].split(" ", 1)[-1]
+        merged[bare] = row
+    for row in active_by_name.values():
+        bare = row["Name"].split(" ", 1)[-1]
+        if bare in merged:
+            dst = merged[bare]
+            if row["Obj. Type"]:
+                dst["Obj. Type"] = row["Obj. Type"]
+                dst["Name"] = row["Name"]
+            if row["Redshift"]:
+                dst["Redshift"] = row["Redshift"]
+            if row["Sender"] and row["Sender"] != "TNS":
+                dst["Sender"] = row["Sender"]
+                dst["Reporting Group/s"] = row["Sender"]
+            if row["Host Name"] and not dst["Host Name"]:
+                dst["Host Name"] = row["Host Name"]
+            if row["Disc. Internal Name"] and not dst["Disc. Internal Name"]:
+                dst["Disc. Internal Name"] = row["Disc. Internal Name"]
+        else:
+            merged[bare] = row
+
+    # Keep BOTH the newest discoveries AND the newest classified supernovae so
+    # classified SNe from the past 2-4 weeks are not crowded out by unclassified ATs.
+    all_rows = list(merged.values())
+    all_rows.sort(key=lambda r: r.get("Discovery Date (UT)", ""), reverse=True)
+    half = max(1, max_rows // 2)
+    classified_rows = [r for r in all_rows if r.get("Obj. Type")]
+    unclassified_rows = [r for r in all_rows if not r.get("Obj. Type")]
+    out = unclassified_rows[:half] + classified_rows[: max_rows - min(half, len(unclassified_rows))]
+    out.sort(key=lambda r: r.get("Discovery Date (UT)", ""), reverse=True)
+    if out:
+        _LAST_PULL_DIAG["fallback_error"] = None
+    print(
+        f"[Rochester Fallback] {len(out)} transients "
+        f"(classified={sum(1 for r in out if r.get('Obj. Type'))}, "
+        f"active={len(active_by_name)}, recent={len(date_rows)})",
+        flush=True,
+    )
+    return out
 
 
 def fetch_classified(days: int = 40, max_pages: int = 40) -> list[dict[str, str]]:
@@ -133,6 +415,7 @@ def fetch_classified(days: int = 40, max_pages: int = 40) -> list[dict[str, str]
         try:
             batch = _fetch_page(f"{_tns_search_base()}?{query}")
         except Exception as exc:
+            _LAST_PULL_DIAG["tns_error"] = f"classified page {page}: {exc}"
             print(f"[TNS Search] page {page} failed: {exc}", flush=True)
             break
         for row in batch:
@@ -172,6 +455,8 @@ def fetch_recent_discoveries(days: int = 7, max_pages: int = 5) -> list[dict[str
         try:
             batch = _fetch_page(f"{_tns_search_base()}?{query}")
         except Exception as exc:
+            if not _LAST_PULL_DIAG.get("tns_error"):
+                _LAST_PULL_DIAG["tns_error"] = f"discovery page {page}: {exc}"
             print(f"[TNS Discovery] page {page} failed: {exc}", flush=True)
             break
         for row in batch:
@@ -325,6 +610,13 @@ def _auto_publish_paths(paths: list[Path]) -> None:
 
 
 def _pull_recent_body(days: int = 40) -> int:
+    _LAST_PULL_DIAG.update({
+        "source": "none",
+        "tns_error": None,
+        "fallback_error": None,
+        "rows_tns": 0,
+        "rows_fallback": 0,
+    })
     # Resume any interrupted publications before discovering new rows.
     try:
         from ingest.publication import recover_pending
@@ -382,22 +674,42 @@ def _pull_recent_body(days: int = 40) -> int:
     if fast_written:
         _publish(fast_written)
 
-    items = fetch_classified(days=days, max_pages=max_pages) if max_pages > 1 else fast_classified
+    # If page 0 of BOTH TNS lanes returned 0 rows (e.g. wis-tns.org blocked this
+    # datacenter IP with 403 or HTML), skip retrying deeper TNS pages and fall
+    # back to the public Rochester Astronomy TNS mirror.
+    if fast_items:
+        _LAST_PULL_DIAG["source"] = "tns"
+        items = fetch_classified(days=days, max_pages=max_pages) if max_pages > 1 else fast_classified
 
-    # Second lane: recent discoveries regardless of classification, so objects
-    # found in the last few days are not invisible while waiting for a report.
-    try:
-        discoveries = fetch_recent_discoveries(days=7, max_pages=min(5, max_pages)) if max_pages > 1 else fast_discoveries
-    except Exception as exc:
-        print(f"[TNS Discovery] lane skipped: {exc}", flush=True)
-        discoveries = fast_discoveries
-    known = {(i.get("Name") or "").strip() for i in items}
-    for d in discoveries:
-        key = (d.get("Name") or "").strip()
-        if key and key not in known:
-            items.append(d)
-            known.add(key)
-    print(f"[TNS Recent] {len(items)} rows total ({len(discoveries)} discovery lane)", flush=True)
+        # Second lane: recent discoveries regardless of classification, so objects
+        # found in the last few days are not invisible while waiting for a report.
+        try:
+            discoveries = fetch_recent_discoveries(days=7, max_pages=min(5, max_pages)) if max_pages > 1 else fast_discoveries
+        except Exception as exc:
+            print(f"[TNS Discovery] lane skipped: {exc}", flush=True)
+            discoveries = fast_discoveries
+        known = {(i.get("Name") or "").strip() for i in items}
+        for d in discoveries:
+            key = (d.get("Name") or "").strip()
+            if key and key not in known:
+                items.append(d)
+                known.add(key)
+        _LAST_PULL_DIAG["rows_tns"] = len(items)
+        print(f"[TNS Recent] {len(items)} rows total ({len(discoveries)} discovery lane)", flush=True)
+    else:
+        items = []
+        fixture_base = (os.environ.get("SNE_TNS_SEARCH_BASE") or "").strip()
+        disable_fb = (os.environ.get("SNE_DISABLE_ROCHESTER_FALLBACK") or "").strip().lower() in ("1", "true", "yes")
+        if not fixture_base and not disable_fb:
+            print(
+                f"[TNS Recent] TNS returned 0 rows (err={_LAST_PULL_DIAG.get('tns_error')}); "
+                "trying Rochester Astronomy TNS mirror fallback...",
+                flush=True,
+            )
+            items = fetch_rochester_fallback(days=days, max_rows=250)
+            _LAST_PULL_DIAG["rows_fallback"] = len(items)
+            if items:
+                _LAST_PULL_DIAG["source"] = "rochester_fallback"
 
     written, pending = _rows_to_written(items)
     _publish(written)

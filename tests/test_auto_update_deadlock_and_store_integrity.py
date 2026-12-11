@@ -239,3 +239,62 @@ def test_durable_queue_startup_purge_caps_flooded_backlog(tmp_path: Path) -> Non
         assert pre == 0
     finally:
         q1.stop()
+
+
+def test_tns_fetch_page_rejects_html_challenge_instead_of_silent_empty(monkeypatch) -> None:
+    """If TNS returns HTTP 200 HTML instead of CSV, _fetch_page must raise a
+    clear diagnostic error rather than silently yielding 0 rows."""
+    import io
+    import pytest
+    from ingest import pull_recent, provider_quota
+
+    monkeypatch.setattr(provider_quota, "acquire", lambda *_a, **_kw: None)
+    monkeypatch.setattr(provider_quota, "record_success", lambda *_a, **_kw: None)
+
+    class _FakeResp:
+        status = 200
+        headers = {"Content-Type": "text/html; charset=UTF-8"}
+
+        def read(self):
+            return b"<html><title>Access Denied</title><body>Blocked</body></html>"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(pull_recent.urllib.request, "urlopen", lambda *a, **kw: _FakeResp())
+    with pytest.raises(RuntimeError, match="non-CSV"):
+        pull_recent._fetch_page("https://www.wis-tns.org/search?format=csv")
+
+
+def test_rochester_fallback_parsers_produce_valid_tns_rows() -> None:
+    """Rochester Astronomy fallback rows must convert cleanly via pull_recent._row()."""
+    from ingest import pull_recent
+
+    sndate_html = (
+        "<table><tr><td>13:04:00.676</td><td>-11:29:23.37</td><td>2026/12/10.248</td>"
+        "<td>2461384.748</td><td>2026/12/10</td><td>2461384</td><td>NGC 4933C</td>"
+        "<td>unk</td><td>19.1</td><td>19.1</td>"
+        '<td><a href="../supernova.html#2026amwc">AT2026amwc</a></td><td>ATLAS26ozb</td></tr></table>'
+    )
+    snactive_html = (
+        '<table><tr><td><a href="../supernova.html#2026amms">2026amms</a></td>'
+        "<td>ESO 217-G14</td><td>11:55:24.475</td><td>-50:18:07.56</td><td>0.0</td>"
+        "<td>15.3</td><td>2026/12/07</td><td>Ia</td><td>0.014410</td><td>15.3</td>"
+        "<td>2026/12/07</td><td>2026/12/07</td><td>ASAS-SN</td><td>ASASSN-26gm</td></tr></table>"
+    )
+
+    d_rows = pull_recent._parse_rochester_sndate(sndate_html, "2026-11-01")
+    a_rows = pull_recent._parse_rochester_snactive(snactive_html, "2026-11-01")
+    assert len(d_rows) == 1
+    assert len(a_rows) == 1
+    assert d_rows[0]["Name"] == "AT 2026amwc"
+    assert d_rows[0]["Sender"] == "ATLAS"
+    assert pull_recent._row(d_rows[0]) is not None
+    sn_row = next(iter(a_rows.values()))
+    assert sn_row["Name"] == "SN 2026amms"
+    assert sn_row["Obj. Type"] == "SN Ia"
+    assert sn_row["Redshift"] == "0.014410"
+    assert pull_recent._row(sn_row) is not None
