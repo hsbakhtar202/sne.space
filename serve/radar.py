@@ -87,50 +87,179 @@ def _get_sne_dirs(now_ts: float | None = None, max_age_days: int = _DEFAULT_MAX_
     return [roots[0] / ep for ep in epochs]
 
 
-def _recent_event_files_from_db(sne_dirs: list[Path], now_ts: float, max_age_days: int) -> list[Path] | None:
-    """Use indexed SQLite catalog.db to pinpoint only recent event JSON files (<5ms).
-
-    Returns None if catalog.db is unavailable or does not point to files in sne_dirs
-    (for example in isolated unit tests with SNE_DATA_DIR only), falling back to a
-    year-filtered directory scan of the active epoch directory.
-    """
-    db_candidates: list[Path] = []
-    if _data_paths is not None:
+def _find_catalog_db() -> Path | None:
+    """Locate the active SQLite CatalogStore database."""
+    env_runtime = (os.environ.get("SNE_RUNTIME_DIR") or "").strip()
+    env_data = (os.environ.get("SNE_DATA_DIR") or "").strip()
+    candidates: list[Path] = []
+    if env_runtime:
+        candidates.append(Path(env_runtime).expanduser() / "catalog.db")
+    elif _data_paths is not None and not env_data:
         try:
-            db_candidates.append(_data_paths.resolve_runtime_dir() / "catalog.db")
+            candidates.append(_data_paths.resolve_runtime_dir() / "catalog.db")
         except Exception:
             pass
-    db_candidates.append(ROOT / "serve/www/assets/catalog.db")
+    if not env_data and not env_runtime:
+        candidates.append(ROOT / "serve/www/assets/catalog.db")
+    elif _data_paths is not None and env_data and not env_runtime:
+        # Container with SNE_DATA_DIR set and /data/sne-runtime mounted
+        mount_db = Path("/data/sne-runtime/catalog.db")
+        if mount_db.is_file():
+            candidates.append(mount_db)
 
-    cutoff_str = (datetime.fromtimestamp(now_ts, tz=timezone.utc) - timedelta(days=max_age_days + 7)).strftime("%Y/%m/%d")
-    for db_path in db_candidates:
-        if not db_path.is_file():
-            continue
-        try:
-            conn = sqlite3.connect(str(db_path), timeout=3.0)
-            conn.execute("PRAGMA query_only=ON")
-            try:
-                rows = conn.execute(
-                    "SELECT name FROM events WHERE sort_date >= ? ORDER BY sort_date DESC LIMIT 2000",
-                    (cutoff_str,),
-                ).fetchall()
-            finally:
-                conn.close()
-            if not rows:
-                return None
-            matched: list[Path] = []
-            for (nm,) in rows:
-                safe = str(nm).replace("/", "_")
-                for d in sne_dirs:
-                    cand = d / f"{safe}.json"
-                    if cand.is_file():
-                        matched.append(cand)
-                        break
-            if matched:
-                return matched
-        except Exception:
-            continue
+    for db_path in candidates:
+        if db_path.is_file():
+            return db_path
     return None
+
+
+def _load_recent_db_rows(now_ts: float, max_age_days: int) -> list[dict[str, Any]]:
+    """Read recent events directly from SQLite catalog.db (<15ms).
+
+    Ensures Radar displays all freshly ingested TNS/Rochester discoveries
+    immediately on boot — even if individual event JSON files on ephemeral
+    storage haven't been recreated after a container redeploy.
+    """
+    db_path = _find_catalog_db()
+    if db_path is None:
+        return []
+    cutoff_str = (
+        datetime.fromtimestamp(now_ts, tz=timezone.utc) - timedelta(days=max_age_days + 7)
+    ).strftime("%Y/%m/%d")
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=3.0)
+        conn.execute("PRAGMA query_only=ON")
+        try:
+            rows = conn.execute(
+                """
+                SELECT name, type, date, mag, ra, dec, phot, meta_json
+                FROM events
+                WHERE sort_date >= ?
+                ORDER BY sort_date DESC
+                LIMIT 2500
+                """,
+                (cutoff_str,),
+            ).fetchall()
+        finally:
+            conn.close()
+        out: list[dict[str, Any]] = []
+        for nm, ctype, ddate, mag, ra_s, dec_s, phot_cnt, meta_raw in rows:
+            if not nm:
+                continue
+            out.append({
+                "name": str(nm),
+                "type": str(ctype or "Candidate"),
+                "date": str(ddate or "—"),
+                "mag": mag,
+                "ra": str(ra_s or ""),
+                "dec": str(dec_s or ""),
+                "phot": int(phot_cnt or 0),
+                "meta_raw": str(meta_raw or ""),
+            })
+        return out
+    except Exception:
+        return []
+
+
+def _record_from_db_row(row: dict[str, Any], now_ts: float) -> dict[str, Any] | None:
+    """Build a radar record directly from a CatalogStore SQLite row when no local JSON exists."""
+    name = row["name"]
+    ra_str = row.get("ra", "").strip()
+    dec_str = row.get("dec", "").strip()
+    ra_deg = ra_to_deg(ra_str) if ra_str and ra_str != "—" else None
+    dec_deg = dec_to_deg(dec_str) if dec_str and dec_str != "—" else None
+
+    meta: dict[str, Any] = {}
+    if row.get("meta_raw"):
+        try:
+            parsed = json.loads(row["meta_raw"])
+            if isinstance(parsed, dict):
+                meta = parsed
+        except Exception:
+            meta = {}
+
+    if (ra_deg is None or dec_deg is None) and meta:
+        ra_deg, dec_deg, m_ra, m_dec = extract_coords(meta)
+        ra_str = ra_str if (ra_str and ra_str != "—") else m_ra
+        dec_str = dec_str if (dec_str and dec_str != "—") else m_dec
+    if ra_deg is None or dec_deg is None:
+        return None
+
+    disc_date = row.get("date", "—")
+    days_since_disc = 9999
+    if disc_date and disc_date != "—":
+        try:
+            parts = disc_date.replace("/", "-").strip().split("-")
+            if len(parts) >= 3:
+                d_obj = datetime(int(parts[0]), int(parts[1]), int(parts[2]), tzinfo=timezone.utc)
+                days_since_disc = max(0, int((now_ts - d_obj.timestamp()) / 86400.0))
+        except Exception:
+            pass
+
+    mag_val: float | None = None
+    band = "discovery"
+    if row.get("mag") is not None:
+        try:
+            mag_val = float(row["mag"])
+        except Exception:
+            mag_val = None
+    if meta:
+        for field in ("discoverymag", "maxappmag"):
+            entries = meta.get(field)
+            if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                if entries[0].get("band"):
+                    band = str(entries[0]["band"])
+                if mag_val is None and "value" in entries[0]:
+                    try:
+                        mag_val = float(entries[0]["value"])
+                    except Exception:
+                        pass
+                break
+    if mag_val is None:
+        return None
+
+    ctype = row.get("type", "Candidate")
+    if not ctype or ctype in ("—", "unclassified"):
+        ctype = "Candidate"
+
+    effective_age = days_since_disc
+    if effective_age <= 14:
+        lifecycle = "active"
+        trend = "new"
+    elif effective_age <= 60:
+        lifecycle = "active"
+        trend = "stable"
+    elif effective_age <= 180:
+        lifecycle = "fading"
+        trend = "fading"
+    else:
+        lifecycle = "extinguished"
+        trend = "stable"
+
+    is_unclassified = (
+        not ctype
+        or ctype.lower() in ("candidate", "at", "other", "unknown", "unclassified", "")
+        or name.startswith("AT")
+    )
+
+    return {
+        "name": name,
+        "ra_deg": round(ra_deg, 5),
+        "dec_deg": round(dec_deg, 5),
+        "ra_str": ra_str,
+        "dec_str": dec_str,
+        "type": ctype,
+        "is_unclassified": is_unclassified,
+        "min_mag": round(mag_val, 2),
+        "latest_mag": round(mag_val, 2),
+        "band": band,
+        "trend": trend,
+        "lifecycle": lifecycle,
+        "days_since_obs": effective_age,
+        "rate_mag_day": 0.0,
+        "discoverdate": disc_date,
+        "photo_count": max(1, int(row.get("phot") or 0)),
+    }
 
 
 def _publish_revision_token() -> str:
@@ -194,34 +323,131 @@ def _extract_fallback_mag_point(ev: dict[str, Any], disc_mjd: float | None) -> l
     return []
 
 
-def _collect_candidate_files(sne_dirs: list[Path], now_ts: float, max_age_days: int) -> list[Path]:
-    """Return candidate JSON files for Radar, preferring O(recent) SQLite lookup."""
-    db_files = _recent_event_files_from_db(sne_dirs, now_ts, max_age_days)
-    if db_files is not None:
-        return db_files
+def _record_from_json_file(f: Path, now: float, now_mjd: float) -> dict[str, Any] | None:
+    """Parse one event JSON file into a rich radar record (with light-curve dm/dt trend)."""
+    try:
+        data = json.loads(f.read_text(encoding="utf-8", errors="replace"))
+        name = next(iter(data.keys()))
+        ev = data[name]
 
-    cutoff_year = (datetime.fromtimestamp(now_ts, tz=timezone.utc) - timedelta(days=max_age_days + 30)).year
-    out: list[Path] = []
-    for sne_dir in sne_dirs:
-        if not sne_dir.is_dir():
-            continue
-        for f in sne_dir.glob("*.json"):
-            # Fast filename year pre-filter (e.g. skip SN2025* once cutoff_year is 2026)
-            m = re.match(r"^(?:SN|AT)(\d{4})", f.stem)
-            if m and int(m.group(1)) < cutoff_year:
-                continue
-            out.append(f)
-    return out
+        ra_deg, dec_deg, ra_str, dec_str = extract_coords(ev)
+        if ra_deg is None or dec_deg is None:
+            return None
+
+        ctype = "Candidate"
+        if ev.get("claimedtype"):
+            first_ct = ev["claimedtype"][0]
+            ctype = first_ct.get("value", "Candidate") if isinstance(first_ct, dict) else str(first_ct)
+
+        disc_date = "—"
+        disc_mjd: float | None = None
+        days_since_disc = 9999
+        if ev.get("discoverdate"):
+            first_dd = ev["discoverdate"][0]
+            disc_date = first_dd.get("value", "—") if isinstance(first_dd, dict) else str(first_dd)
+            try:
+                clean_dd = disc_date.replace("/", "-").strip()
+                parts = clean_dd.split("-")
+                if len(parts) >= 3:
+                    d_obj = datetime(int(parts[0]), int(parts[1]), int(parts[2]), tzinfo=timezone.utc)
+                    disc_ts = d_obj.timestamp()
+                    disc_mjd = 40587.0 + disc_ts / 86400.0
+                    days_since_disc = max(0, int((now - disc_ts) / 86400.0))
+            except Exception:
+                pass
+
+        # Process photometry detections, falling back to discoverymag/maxappmag
+        # so brand-new TNS/Rochester alerts appear before full light-curve enrichment.
+        photo = ev.get("photometry", [])
+        valid_pts = []
+        for p in photo:
+            if "time" in p and "magnitude" in p and not p.get("upperlimit", False):
+                try:
+                    valid_pts.append({
+                        "mjd": float(p["time"]),
+                        "mag": float(p["magnitude"]),
+                        "band": str(p.get("band", "other")),
+                        "tel": str(p.get("telescope", ""))
+                    })
+                except Exception:
+                    continue
+
+        if not valid_pts:
+            valid_pts = _extract_fallback_mag_point(ev, disc_mjd)
+        if not valid_pts:
+            return None
+
+        valid_pts.sort(key=lambda x: x["mjd"])
+        min_mag = min(p["mag"] for p in valid_pts)
+        latest_pt = valid_pts[-1]
+        latest_mag = latest_pt["mag"]
+        latest_mjd = latest_pt["mjd"]
+
+        days_since_obs = max(0, int(now_mjd - latest_mjd))
+        effective_age = min(days_since_obs, days_since_disc)
+
+        # Rate of change dm/dt
+        trend = "stable"
+        rate = 0.0
+        if len(valid_pts) >= 2:
+            prev_pt = valid_pts[-2]
+            dt = latest_mjd - prev_pt["mjd"]
+            if 0.1 <= dt <= 60.0:
+                dm = latest_mag - prev_pt["mag"]
+                rate = dm / dt
+                if rate < -0.02 and effective_age <= 60:
+                    trend = "rising"
+                elif rate > 0.02 and effective_age <= 180:
+                    trend = "fading"
+
+        if effective_age <= 14:
+            lifecycle = "active"
+            if trend == "stable":
+                trend = "new"
+        elif effective_age <= 60:
+            lifecycle = "active"
+        elif effective_age <= 180:
+            lifecycle = "fading"
+        else:
+            lifecycle = "extinguished"
+
+        is_unclassified = (
+            not ctype or
+            ctype.lower() in ("candidate", "at", "other", "unknown", "unclassified", "") or
+            name.startswith("AT")
+        )
+
+        return {
+            "name": name,
+            "ra_deg": round(ra_deg, 5),
+            "dec_deg": round(dec_deg, 5),
+            "ra_str": ra_str,
+            "dec_str": dec_str,
+            "type": ctype,
+            "is_unclassified": is_unclassified,
+            "min_mag": round(min_mag, 2),
+            "latest_mag": round(latest_mag, 2),
+            "band": latest_pt["band"],
+            "trend": trend,
+            "lifecycle": lifecycle,
+            "days_since_obs": effective_age,
+            "rate_mag_day": round(rate, 3),
+            "discoverdate": disc_date,
+            "photo_count": len(valid_pts)
+        }
+    except Exception:
+        return None
 
 
 def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE_DAYS) -> list[dict[str, Any]]:
-    """Scan recent supernova catalogs and build lightweight radar records."""
+    """Scan recent supernova catalogs (CatalogStore + local active-epoch JSONs)."""
     global _RADAR_CACHE, _RADAR_CACHE_KEY, _RADAR_CACHE_REV, _LAST_SCAN_TIME
 
     now = time.time()
     sne_dirs = _get_sne_dirs(now_ts=now, max_age_days=max_age_days)
+    db_path = _find_catalog_db()
     rev_token = _publish_revision_token()
-    base_key = (tuple(str(d) for d in sne_dirs), max_age_days)
+    base_key = (tuple(str(d) for d in sne_dirs), str(db_path or ""), max_age_days)
 
     # Fast unlocked read path: return cached results within TTL, or within the
     # 60s refresh cooldown when publish_revision is churning during active ingest.
@@ -242,128 +468,43 @@ def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE
             if rev_token == _RADAR_CACHE_REV and age < _CACHE_TTL_SECONDS:
                 return _RADAR_CACHE[:limit]
 
-        all_records: list[dict[str, Any]] = []
-        recent_records: list[dict[str, Any]] = []
+        by_name: dict[str, dict[str, Any]] = {}
         now_mjd = 40587.0 + now / 86400.0
-        candidate_files = _collect_candidate_files(sne_dirs, now, max_age_days)
 
-        for f in candidate_files:
-            try:
-                data = json.loads(f.read_text(encoding="utf-8", errors="replace"))
-                name = next(iter(data.keys()))
-                ev = data[name]
-
-                ra_deg, dec_deg, ra_str, dec_str = extract_coords(ev)
-                if ra_deg is None or dec_deg is None:
+        # 1. Primary: read all recent events directly from persistent SQLite catalog.db.
+        #    When the corresponding JSON file also exists on disk, enrich from the JSON
+        #    for full light-curve trend; otherwise synthesize directly from the DB row.
+        db_rows = _load_recent_db_rows(now, max_age_days)
+        if db_rows:
+            for row in db_rows:
+                nm = row["name"]
+                safe = nm.replace("/", "_")
+                rec: dict[str, Any] | None = None
+                for d in sne_dirs:
+                    cand = d / f"{safe}.json"
+                    if cand.is_file():
+                        rec = _record_from_json_file(cand, now, now_mjd)
+                        break
+                if rec is None:
+                    rec = _record_from_db_row(row, now)
+                if rec is not None:
+                    by_name[rec["name"]] = rec
+        else:
+            # 2. Fallback when no catalog.db is available (e.g. isolated SNE_DATA_DIR tests)
+            cutoff_year = (datetime.fromtimestamp(now, tz=timezone.utc) - timedelta(days=max_age_days + 30)).year
+            for sne_dir in sne_dirs:
+                if not sne_dir.is_dir():
                     continue
+                for f in sne_dir.glob("*.json"):
+                    m = re.match(r"^(?:SN|AT)(\d{4})", f.stem)
+                    if m and int(m.group(1)) < cutoff_year:
+                        continue
+                    rec = _record_from_json_file(f, now, now_mjd)
+                    if rec is not None:
+                        by_name[rec["name"]] = rec
 
-                ctype = "Candidate"
-                if ev.get("claimedtype"):
-                    first_ct = ev["claimedtype"][0]
-                    ctype = first_ct.get("value", "Candidate") if isinstance(first_ct, dict) else str(first_ct)
-
-                disc_date = "—"
-                disc_mjd: float | None = None
-                days_since_disc = 9999
-                if ev.get("discoverdate"):
-                    first_dd = ev["discoverdate"][0]
-                    disc_date = first_dd.get("value", "—") if isinstance(first_dd, dict) else str(first_dd)
-                    try:
-                        clean_dd = disc_date.replace("/", "-").strip()
-                        parts = clean_dd.split("-")
-                        if len(parts) >= 3:
-                            d_obj = datetime(int(parts[0]), int(parts[1]), int(parts[2]), tzinfo=timezone.utc)
-                            disc_ts = d_obj.timestamp()
-                            disc_mjd = 40587.0 + disc_ts / 86400.0
-                            days_since_disc = max(0, int((now - disc_ts) / 86400.0))
-                    except Exception:
-                        pass
-
-                # Process photometry detections, falling back to discoverymag/maxappmag
-                # so brand-new TNS/Rochester alerts appear before full light-curve enrichment.
-                photo = ev.get("photometry", [])
-                valid_pts = []
-                for p in photo:
-                    if "time" in p and "magnitude" in p and not p.get("upperlimit", False):
-                        try:
-                            valid_pts.append({
-                                "mjd": float(p["time"]),
-                                "mag": float(p["magnitude"]),
-                                "band": str(p.get("band", "other")),
-                                "tel": str(p.get("telescope", ""))
-                            })
-                        except Exception:
-                            continue
-
-                if not valid_pts:
-                    valid_pts = _extract_fallback_mag_point(ev, disc_mjd)
-                if not valid_pts:
-                    continue
-
-                valid_pts.sort(key=lambda x: x["mjd"])
-                min_mag = min(p["mag"] for p in valid_pts)
-                latest_pt = valid_pts[-1]
-                latest_mag = latest_pt["mag"]
-                latest_mjd = latest_pt["mjd"]
-
-                days_since_obs = max(0, int(now_mjd - latest_mjd))
-                effective_age = min(days_since_obs, days_since_disc)
-
-                # Rate of change dm/dt
-                trend = "stable"
-                rate = 0.0
-                if len(valid_pts) >= 2:
-                    prev_pt = valid_pts[-2]
-                    dt = latest_mjd - prev_pt["mjd"]
-                    if 0.1 <= dt <= 60.0:
-                        dm = latest_mag - prev_pt["mag"]
-                        rate = dm / dt
-                        if rate < -0.02 and effective_age <= 60:
-                            trend = "rising"
-                        elif rate > 0.02 and effective_age <= 180:
-                            trend = "fading"
-
-                if effective_age <= 14:
-                    lifecycle = "active"
-                    if trend == "stable":
-                        trend = "new"
-                elif effective_age <= 60:
-                    lifecycle = "active"
-                elif effective_age <= 180:
-                    lifecycle = "fading"
-                else:
-                    lifecycle = "extinguished"
-
-                is_unclassified = (
-                    not ctype or
-                    ctype.lower() in ("candidate", "at", "other", "unknown", "") or
-                    name.startswith("AT")
-                )
-
-                rec = {
-                    "name": name,
-                    "ra_deg": round(ra_deg, 5),
-                    "dec_deg": round(dec_deg, 5),
-                    "ra_str": ra_str,
-                    "dec_str": dec_str,
-                    "type": ctype,
-                    "is_unclassified": is_unclassified,
-                    "min_mag": round(min_mag, 2),
-                    "latest_mag": round(latest_mag, 2),
-                    "band": latest_pt["band"],
-                    "trend": trend,
-                    "lifecycle": lifecycle,
-                    "days_since_obs": effective_age,
-                    "rate_mag_day": round(rate, 3),
-                    "discoverdate": disc_date,
-                    "photo_count": len(valid_pts)
-                }
-                all_records.append(rec)
-                if effective_age <= max_age_days:
-                    recent_records.append(rec)
-            except Exception:
-                continue
-
+        all_records = list(by_name.values())
+        recent_records = [r for r in all_records if r["days_since_obs"] <= max_age_days]
         records = recent_records if recent_records else all_records
 
         # Sort so active recent discoveries are at the top

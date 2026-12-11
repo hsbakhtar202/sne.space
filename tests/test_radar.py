@@ -105,3 +105,46 @@ def test_scan_uses_sne_data_dir_and_discoverymag_fallback_and_isolated_cache(mon
     html_bright = radar.render_radar_page(obs_key="keck", filter_mode="bright")
     assert "AT2026fresh" in html_bright
     assert "SN2026fade" not in html_bright
+
+
+def test_radar_reads_fresh_discoveries_from_catalog_db_without_json_files(monkeypatch, tmp_path: Path) -> None:
+    from serve import catalog_store
+
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir(parents=True)
+    empty_data = tmp_path / "empty_data"
+    (empty_data / "sne-2025-2029").mkdir(parents=True)
+
+    today_str = datetime.now(timezone.utc).strftime("%Y/%m/%d")
+    seed = tmp_path / "seed.json"
+    seed.write_text(
+        json.dumps([
+            {
+                "name": "AT2026amwh",
+                "ra": [{"value": "05:00:00.000"}],
+                "dec": [{"value": "+20:00:00.00"}],
+                "discoverdate": [{"value": today_str}],
+                "maxappmag": [{"value": "17.8"}],
+                "claimedtype": [{"value": "unclassified"}],
+            }
+        ]),
+        encoding="utf-8",
+    )
+    store = catalog_store.CatalogStore(runtime_dir / "catalog.db")
+    assert store.build([seed]) is True
+    store.close()
+
+    monkeypatch.setenv("SNE_RUNTIME_DIR", str(runtime_dir))
+    monkeypatch.setenv("SNE_DATA_DIR", str(empty_data))
+    radar.invalidate_radar_cache()
+
+    targets = radar.scan_catalog_targets(limit=50)
+    assert any(t["name"] == "AT2026amwh" for t in targets)
+    rec = next(t for t in targets if t["name"] == "AT2026amwh")
+    assert rec["lifecycle"] == "active"
+    assert rec["days_since_obs"] <= 1
+    assert rec["latest_mag"] == 17.8
+
+    html = radar.render_radar_page(obs_key="keck", filter_mode="discoveries")
+    assert "AT2026amwh" in html
+    assert "Fresh Discoveries (&lt;30d) (1)" in html
