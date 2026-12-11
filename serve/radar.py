@@ -21,11 +21,17 @@ try:
 except Exception:
     from serve.event_render import ra_to_deg, dec_to_deg, extract_coords
 
+try:
+    import data_paths as _data_paths
+except Exception:
+    try:
+        from serve import data_paths as _data_paths
+    except Exception:
+        _data_paths = None
+
 ROOT = Path(__file__).resolve().parent.parent
-SNE_DIRS = [
-    ROOT / "serve/www/astrocats/astrocats/supernovae/output/sne-2025-2029",
-    ROOT / "serve/www/astrocats/astrocats/supernovae/output/sne-2020-2024",
-]
+_DEFAULT_OUTPUT_ROOT = ROOT / "serve/www/astrocats/astrocats/supernovae/output"
+_RECENT_EPOCHS = ("sne-2025-2029", "sne-2020-2024")
 
 # Observatory presets
 OBSERVATORIES = {
@@ -36,21 +42,105 @@ OBSERVATORIES = {
 }
 
 _RADAR_CACHE: list[dict[str, Any]] = []
+_RADAR_CACHE_KEY: tuple[Any, ...] | None = None
 _LAST_SCAN_TIME: float = 0.0
+_CACHE_TTL_SECONDS: float = 120.0
+_DEFAULT_MAX_AGE_DAYS: int = 180
 
 
-def scan_catalog_targets(limit: int = 1500) -> list[dict[str, Any]]:
+def _get_sne_dirs() -> list[Path]:
+    """Resolve live corpus epoch directories via SNE_DATA_DIR / data_paths."""
+    roots: list[Path] = []
+    if _data_paths is not None:
+        try:
+            roots.append(_data_paths.resolve_output_dir())
+        except Exception:
+            pass
+    if _DEFAULT_OUTPUT_ROOT not in roots:
+        roots.append(_DEFAULT_OUTPUT_ROOT)
+
+    for root in roots:
+        dirs = [root / ep for ep in _RECENT_EPOCHS if (root / ep).is_dir()]
+        if dirs:
+            return dirs
+    return [roots[0] / ep for ep in _RECENT_EPOCHS]
+
+
+def _publish_revision_token() -> str:
+    """Read current publish revision token so Radar refreshes promptly after ingest."""
+    candidates: list[Path] = []
+    if _data_paths is not None:
+        try:
+            candidates.append(_data_paths.runtime_asset_path("publish_revision_seq.txt"))
+        except Exception:
+            pass
+    candidates.append(ROOT / "serve/www/assets/publish_revision_seq.txt")
+    for p in candidates:
+        try:
+            if p.is_file():
+                return p.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+    return ""
+
+
+def invalidate_radar_cache() -> None:
+    """Clear the in-memory radar scan cache."""
+    global _RADAR_CACHE, _RADAR_CACHE_KEY, _LAST_SCAN_TIME
+    _RADAR_CACHE = []
+    _RADAR_CACHE_KEY = None
+    _LAST_SCAN_TIME = 0.0
+
+
+def _extract_fallback_mag_point(ev: dict[str, Any], disc_mjd: float | None) -> list[dict[str, Any]]:
+    """Use discoverymag / maxappmag when photometry detections have not yet been enriched."""
+    for field in ("discoverymag", "maxappmag"):
+        entries = ev.get(field)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict) or "value" not in item:
+                continue
+            try:
+                mag = float(item["value"])
+            except Exception:
+                continue
+            mjd = None
+            if "time" in item:
+                try:
+                    mjd = float(item["time"])
+                except Exception:
+                    mjd = None
+            if mjd is None:
+                mjd = disc_mjd
+            if mjd is None:
+                continue
+            band = str(item.get("band") or "discovery")
+            return [{
+                "mjd": mjd,
+                "mag": mag,
+                "band": band,
+                "tel": str(item.get("telescope", "")),
+            }]
+    return []
+
+
+def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE_DAYS) -> list[dict[str, Any]]:
     """Scan recent supernova catalogs and build lightweight radar records."""
-    global _RADAR_CACHE, _LAST_SCAN_TIME
+    global _RADAR_CACHE, _RADAR_CACHE_KEY, _LAST_SCAN_TIME
 
     now = time.time()
-    if _RADAR_CACHE and (now - _LAST_SCAN_TIME) < 300:
-        return _RADAR_CACHE
+    sne_dirs = _get_sne_dirs()
+    rev_token = _publish_revision_token()
+    cache_key = (tuple(str(d) for d in sne_dirs), max_age_days, rev_token)
+    if _RADAR_CACHE and _RADAR_CACHE_KEY == cache_key and (now - _LAST_SCAN_TIME) < _CACHE_TTL_SECONDS:
+        return _RADAR_CACHE[:limit]
 
-    records = []
+    all_records: list[dict[str, Any]] = []
+    recent_records: list[dict[str, Any]] = []
     now_mjd = 40587.0 + now / 86400.0
 
-    for sne_dir in SNE_DIRS:
+    for sne_dir in sne_dirs:
         if not sne_dir.is_dir():
             continue
         for f in sne_dir.glob("*.json"):
@@ -69,6 +159,7 @@ def scan_catalog_targets(limit: int = 1500) -> list[dict[str, Any]]:
                     ctype = first_ct.get("value", "Candidate") if isinstance(first_ct, dict) else str(first_ct)
 
                 disc_date = "—"
+                disc_mjd: float | None = None
                 days_since_disc = 9999
                 if ev.get("discoverdate"):
                     first_dd = ev["discoverdate"][0]
@@ -78,11 +169,14 @@ def scan_catalog_targets(limit: int = 1500) -> list[dict[str, Any]]:
                         parts = clean_dd.split("-")
                         if len(parts) >= 3:
                             d_obj = datetime(int(parts[0]), int(parts[1]), int(parts[2]), tzinfo=timezone.utc)
-                            days_since_disc = max(0, int((now - d_obj.timestamp()) / 86400.0))
+                            disc_ts = d_obj.timestamp()
+                            disc_mjd = 40587.0 + disc_ts / 86400.0
+                            days_since_disc = max(0, int((now - disc_ts) / 86400.0))
                     except Exception:
                         pass
 
-                # Process photometry
+                # Process photometry detections, falling back to discoverymag/maxappmag
+                # so brand-new TNS/Rochester alerts appear before full light-curve enrichment.
                 photo = ev.get("photometry", [])
                 valid_pts = []
                 for p in photo:
@@ -97,6 +191,8 @@ def scan_catalog_targets(limit: int = 1500) -> list[dict[str, Any]]:
                         except Exception:
                             continue
 
+                if not valid_pts:
+                    valid_pts = _extract_fallback_mag_point(ev, disc_mjd)
                 if not valid_pts:
                     continue
 
@@ -140,7 +236,7 @@ def scan_catalog_targets(limit: int = 1500) -> list[dict[str, Any]]:
                     name.startswith("AT")
                 )
 
-                records.append({
+                rec = {
                     "name": name,
                     "ra_deg": round(ra_deg, 5),
                     "dec_deg": round(dec_deg, 5),
@@ -157,9 +253,14 @@ def scan_catalog_targets(limit: int = 1500) -> list[dict[str, Any]]:
                     "rate_mag_day": round(rate, 3),
                     "discoverdate": disc_date,
                     "photo_count": len(valid_pts)
-                })
+                }
+                all_records.append(rec)
+                if effective_age <= max_age_days:
+                    recent_records.append(rec)
             except Exception:
                 continue
+
+    records = recent_records if recent_records else all_records
 
     # Sort so active recent discoveries are at the top
     def _sort_key(t):
@@ -167,44 +268,101 @@ def scan_catalog_targets(limit: int = 1500) -> list[dict[str, Any]]:
         return (life_tier, t["days_since_obs"], t["latest_mag"])
 
     records.sort(key=_sort_key)
-    _RADAR_CACHE = records[:limit]
+    _RADAR_CACHE = records
+    _RADAR_CACHE_KEY = cache_key
     _LAST_SCAN_TIME = now
-    return _RADAR_CACHE
+    return _RADAR_CACHE[:limit]
+
+
+def _solar_ra_dec_deg(jd: float) -> tuple[float, float]:
+    """Low-precision Astronomical Almanac solar equatorial coordinates (~0.01 deg accuracy)."""
+    n = jd - 2451545.0
+    mean_lon = (280.460 + 0.9856474 * n) % 360.0
+    mean_anom = math.radians((357.528 + 0.9856003 * n) % 360.0)
+    ecl_lon = math.radians(mean_lon + 1.915 * math.sin(mean_anom) + 0.020 * math.sin(2.0 * mean_anom))
+    obliq = math.radians(23.439 - 0.0000004 * n)
+    sin_ecl = math.sin(ecl_lon)
+    ra_sun = math.degrees(math.atan2(math.cos(obliq) * sin_ecl, math.cos(ecl_lon))) % 360.0
+    dec_sun = math.degrees(math.asin(max(-1.0, min(1.0, math.sin(obliq) * sin_ecl))))
+    return ra_sun, dec_sun
+
+
+def _astronomical_dark_steps(
+    lat_deg: float,
+    lon_deg: float,
+    now: datetime,
+    step_minutes: int = 15,
+    twilight_deg: float = -18.0,
+) -> tuple[list[tuple[float, float]], float]:
+    """Return midpoint (utc_ts, lst_deg) samples during tonight's astronomical darkness.
+
+    Centers the search window on local mean solar midnight (derived from site
+    longitude, immune to DST shifts) and retains only midpoint intervals where
+    the Sun is below ``twilight_deg`` (-18 deg = astronomical darkness).
+    """
+    now_ts = now.timestamp()
+    utc_hour = (now_ts % 86400.0) / 3600.0
+    solar_hour = (utc_hour + lon_deg / 15.0) % 24.0
+    # Hours from now to tonight's local solar midnight:
+    # if currently before solar noon (<12h), midnight was earlier today (-solar_hour);
+    # otherwise midnight is upcoming (+(24 - solar_hour)).
+    if solar_hour < 12.0:
+        midnight_ts = now_ts - solar_hour * 3600.0
+    else:
+        midnight_ts = now_ts + (24.0 - solar_hour) * 3600.0
+
+    # Sweep 16 hours centered on local solar midnight using midpoint integration
+    # so boundary ticks never overcount observing duration.
+    step_sec = step_minutes * 60
+    dt_hr = step_minutes / 60.0
+    n_steps = int((16 * 3600) // step_sec)
+    start_ts = midnight_ts - 8 * 3600.0
+
+    lat_rad = math.radians(lat_deg)
+    sin_lat = math.sin(lat_rad)
+    cos_lat = math.cos(lat_rad)
+
+    dark_steps: list[tuple[float, float]] = []
+    nautical_steps: list[tuple[float, float]] = []
+
+    for i in range(n_steps):
+        t_ts = start_ts + (i + 0.5) * step_sec
+        jd = (t_ts / 86400.0) + 2440587.5
+        gmst = (280.46061837 + 360.98564736629 * (jd - 2451545.0)) % 360.0
+        lst_deg = (gmst + lon_deg) % 360.0
+
+        ra_sun, dec_sun = _solar_ra_dec_deg(jd)
+        dec_sun_rad = math.radians(dec_sun)
+        h_sun_rad = math.radians(lst_deg - ra_sun)
+        sin_sun_alt = sin_lat * math.sin(dec_sun_rad) + cos_lat * math.cos(dec_sun_rad) * math.cos(h_sun_rad)
+        sun_alt_deg = math.degrees(math.asin(max(-1.0, min(1.0, sin_sun_alt))))
+
+        if sun_alt_deg <= twilight_deg:
+            dark_steps.append((t_ts, lst_deg))
+        if sun_alt_deg <= -12.0:
+            nautical_steps.append((t_ts, lst_deg))
+
+    # High-latitude summer fallback if Sun never drops below -18 deg
+    steps = dark_steps if dark_steps else nautical_steps
+    return steps, dt_hr
 
 
 def compute_observability_for_targets(
     targets: list[dict[str, Any]],
-    obs_key: str = "keck"
+    obs_key: str = "keck",
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Calculate tonight's airmass and observability metrics for a list of targets."""
+    """Calculate tonight's astronomical-darkness airmass and observability metrics."""
     site = OBSERVATORIES.get(obs_key, OBSERVATORIES["keck"])
     lat_deg = site["lat"]
     lon_deg = site["lon"]
-    tz_offset = site["tz"]
 
-    now = datetime.now(timezone.utc)
-    now_utc_ts = now.timestamp()
-    obs_local_now = datetime.fromtimestamp(now_utc_ts + tz_offset * 3600, tz=timezone.utc)
+    now_dt = now if now is not None else datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
 
-    # If currently in the morning (local < 12:00), the observing night started yesterday at 18:00
-    if obs_local_now.hour < 12:
-        start_local = (obs_local_now - timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
-    else:
-        start_local = obs_local_now.replace(hour=18, minute=0, second=0, microsecond=0)
-    start_utc_ts = start_local.timestamp() - tz_offset * 3600
-
-    # Precalculate sidereal time across 25 time steps (every 30 min from 18:00 to 06:00)
-    time_steps = []
-    for step in range(25):
-        t_ts = start_utc_ts + step * 1800
-        jd = (t_ts / 86400.0) + 2440587.5
-        gmst = (280.46061837 + 360.98564736629 * (jd - 2451545.0)) % 360.0
-        if gmst < 0:
-            gmst += 360.0
-        lst_deg = (gmst + lon_deg) % 360.0
-        if lst_deg < 0:
-            lst_deg += 360.0
-        time_steps.append((t_ts, lst_deg))
+    time_steps, dt_hr = _astronomical_dark_steps(lat_deg, lon_deg, now_dt)
+    night_dark_hours = round(len(time_steps) * dt_hr, 1)
 
     lat_rad = math.radians(lat_deg)
     sin_lat = math.sin(lat_rad)
@@ -237,11 +395,12 @@ def compute_observability_for_targets(
                     if x < min_x:
                         min_x = x
                     if x <= 2.0:
-                        obs_hours += 0.5
+                        obs_hours += dt_hr
 
         t_copy = dict(t)
         t_copy["min_airmass"] = round(min_x, 2) if min_x < 5.0 else None
         t_copy["observable_hours"] = round(obs_hours, 1)
+        t_copy["dark_night_hours"] = night_dark_hours
         t_copy["is_observable_tonight"] = obs_hours >= 1.0
         enriched.append(t_copy)
 
@@ -262,9 +421,13 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
     # Counts for tab badges
     count_active = len([t for t in enriched if t["lifecycle"] == "active" and t["is_observable_tonight"]])
     count_fresh = len([t for t in enriched if t.get("days_since_obs", 9999) <= 30 and t["is_observable_tonight"]])
-    count_bright = len([t for t in enriched if t["latest_mag"] < 18.5 and t["is_observable_tonight"]])
+    count_bright = len([
+        t for t in enriched
+        if t["lifecycle"] == "active" and t["latest_mag"] < 18.5 and t["is_observable_tonight"]
+    ])
     count_unclass = len([t for t in enriched if t["is_unclassified"] and t["is_observable_tonight"]])
     count_all = len([t for t in enriched if t["is_observable_tonight"]])
+    dark_hours_str = f"{enriched[0]['dark_night_hours']:.1f} hrs" if enriched else "tonight"
 
     # Filter targets
     if filter_mode in ("active", "rising"):
@@ -280,7 +443,10 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
             filtered = [t for t in enriched if t.get("days_since_obs", 9999) <= 30]
         filtered.sort(key=lambda x: (x.get("days_since_obs", 9999), x.get("latest_mag", 99)))
     elif filter_mode == "bright":
-        filtered = [t for t in enriched if t["is_observable_tonight"] and t["latest_mag"] < 18.5]
+        filtered = [
+            t for t in enriched
+            if t["is_observable_tonight"] and t["lifecycle"] == "active" and t["latest_mag"] < 18.5
+        ]
         filtered.sort(key=lambda x: x["latest_mag"])
     elif filter_mode == "unclassified":
         filtered = [t for t in enriched if t["is_unclassified"] and t["is_observable_tonight"]]
@@ -289,9 +455,10 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
         filtered = [t for t in enriched if t["is_observable_tonight"]]
         filtered.sort(key=lambda x: (0 if x["lifecycle"] == "active" else 1, x.get("days_since_obs", 9999), x["latest_mag"]))
 
-    # Table rows
+    # Table rows (capped at 100 rows for browser performance; full set available via JSON/CSV export)
+    display_limit = 100
     rows_html = []
-    for t in filtered[:100]:
+    for t in filtered[:display_limit]:
         t_name = t["name"]
         days = t.get("days_since_obs", 0)
         lifecycle = t.get("lifecycle", "extinguished")
@@ -318,11 +485,12 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
         airmass_str = f"{t['min_airmass']:.2f}" if t['min_airmass'] else "Below Horiz."
         win_str = f"{t['observable_hours']:.1f} hrs" if t['observable_hours'] > 0 else "0.0 hrs"
 
-        target_note = (
-            '<div style="font-size:0.7rem;color:#94a3b8">Host Galaxy Pointing</div>'
-            if lifecycle == "extinguished"
-            else '<div style="font-size:0.7rem;color:#34d399;font-weight:600">Active Transient</div>'
-        )
+        if lifecycle == "active":
+            target_note = '<div style="font-size:0.7rem;color:#34d399;font-weight:600">Active Transient</div>'
+        elif lifecycle == "fading":
+            target_note = '<div style="font-size:0.7rem;color:#f59e0b;font-weight:600">Late-Phase / Fading</div>'
+        else:
+            target_note = '<div style="font-size:0.7rem;color:#94a3b8">Host Galaxy Pointing</div>'
 
         rows_html.append(f"""
         <tr>
@@ -349,6 +517,15 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
         """)
 
     table_body = "".join(rows_html) if rows_html else "<tr><td colspan='6' style='text-align:center;padding:2rem'>No targets match the current filter.</td></tr>"
+    shown_count = min(len(filtered), display_limit)
+    cap_notice = (
+        f'<div style="margin-top:0.85rem;font-size:0.8rem;color:var(--text-muted);text-align:right">'
+        f'Showing top <strong>{shown_count}</strong> of <strong>{len(filtered)}</strong> matching targets '
+        f'(recent transients &le;180d, sorted by recency &amp; brightness). '
+        f'<a href="/api/radar.json?obs={obs_key}" style="color:var(--accent)">Export JSON</a> for all targets.</div>'
+        if len(filtered) > display_limit
+        else ""
+    )
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -701,8 +878,8 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
 
     <div style="margin-bottom:1.25rem;padding:0.75rem 1rem;background:rgba(56,189,248,0.06);border:1px solid rgba(56,189,248,0.25);border-radius:8px;font-size:0.83rem;line-height:1.5;color:#cbd5e1;">
       <strong>🔭 Astronomical Ephemeris vs. Physical Transience:</strong>
-      The pointing window shows when celestial coordinates rise above airmass <em>X &lt; 2.0</em> from the chosen observatory tonight.
-      Fresh, physically radiating transients in outburst are highlighted with <span class="badge badge-green" style="font-size:0.7rem">● Active Outburst</span> or <span class="badge badge-green" style="font-size:0.7rem">▲ New Discovery</span>, while older targets are marked <span class="badge badge-orange" style="font-size:0.7rem">▼ Late Fading</span> or <span class="badge badge-gray" style="font-size:0.7rem">● Extinguished</span>.
+      Pointing windows integrate 15-minute midpoints during tonight&apos;s astronomical darkness (Sun alt &lt; &minus;18&deg;, <strong>{dark_hours_str}</strong> at {site['name'].split(' ')[0]}) when coordinates reach airmass <em>X &le; 2.0</em> (alt &ge; 30&deg;).
+      Only recent transients (&le;180d) are scanned; active outbursts (&le;60d) are highlighted with <span class="badge badge-green" style="font-size:0.7rem">● Active Outburst</span> or <span class="badge badge-green" style="font-size:0.7rem">▲ New Discovery</span>, while 61&ndash;180d targets are marked <span class="badge badge-orange" style="font-size:0.7rem">▼ Late Fading</span>.
     </div>
 
     <div class="controls-bar">
@@ -735,6 +912,7 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
         {table_body}
       </tbody>
     </table>
+    {cap_notice}
   </main>
   <!-- WebMCP In-Browser Agentic Tools -->
   <script src="/assets/webmcp.js"></script>
