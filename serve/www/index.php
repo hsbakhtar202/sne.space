@@ -27,8 +27,11 @@ if (is_file($recentCatPath)) {
 // numbers were hardcoded and diverged from the API. Fall back to the historical
 // constants only when the snapshot is unavailable.
 $CAT_TOTAL = 110356;              // fallback only
-$CAT_TOTAL_LABEL = '110,222';     // fallback only
+$CAT_TOTAL_LABEL = '110,356';     // fallback only
 $CAT_TOTAL_SHORT = '110k+';       // fallback only
+$CAT_SPECTRA_LABEL = '20,965';    // fallback only
+$CAT_PHOTO_LABEL = '673,154';     // fallback only
+$CAT_YEAR = date('Y');
 $CAT_STATS = null;
 $catStatsPath = $runtimeDir . '/catalog-stats.json';
 if (is_file($catStatsPath)) {
@@ -38,6 +41,12 @@ if (is_file($catStatsPath)) {
         $CAT_TOTAL = (int)$cs['total'];
         $CAT_TOTAL_LABEL = number_format($CAT_TOTAL);
         $CAT_TOTAL_SHORT = floor($CAT_TOTAL / 1000) . 'k+';
+        if (!empty($cs['spectra_count']) && (int)$cs['spectra_count'] > 0) {
+            $CAT_SPECTRA_LABEL = number_format((int)$cs['spectra_count']);
+        }
+        if (!empty($cs['photometry_points']) && (int)$cs['photometry_points'] > 0) {
+            $CAT_PHOTO_LABEL = number_format((int)$cs['photometry_points']);
+        }
     }
 }
 
@@ -83,7 +92,7 @@ function _fmt_field_val($field): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>sne.space — Supernova & Transient Catalog</title>
-<meta name="description" content="sne.space is an independently operated astrophysical archive containing multi-band light curves, calibrated spectra, and metadata for over 110,000 supernovae from 1000 AD to 2026+. Maintained by the sne.space project.">
+<meta name="description" content="sne.space is an independently operated astrophysical archive containing multi-band light curves, calibrated spectra, and metadata for over <?php echo $CAT_TOTAL_LABEL; ?> supernovae from 1000 AD to <?php echo $CAT_YEAR; ?>+. Maintained by the sne.space project.">
 <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/json">
 <link rel="ard" href="/.well-known/ard.json" type="application/json">
 <link rel="webmcp-manifest" href="/.well-known/webmcp" type="application/json">
@@ -656,7 +665,7 @@ function _fmt_field_val($field): string {
   <main>
     <section class="catalog-hero">
       <h1 class="hero-headline">sne.space</h1>
-      <p class="hero-subtext">A community-curated astronomical repository indexing <?php echo $CAT_TOTAL_LABEL; ?>+ explosive transients, multi-band optical light curves, and calibrated spectra from 1000 AD to 2026+.</p>
+      <p class="hero-subtext">A community-curated astronomical repository indexing <?php echo $CAT_TOTAL_LABEL; ?>+ explosive transients, multi-band optical light curves, and calibrated spectra from 1000 AD to <?php echo $CAT_YEAR; ?>+.</p>
 
       <div class="stats-telemetry-row">
         <div class="telemetry-card">
@@ -666,12 +675,12 @@ function _fmt_field_val($field): string {
         </div>
         <div class="telemetry-card">
           <div class="telemetry-label">Calibrated Spectra</div>
-          <div class="telemetry-val">20,965</div>
+          <div class="telemetry-val" id="hero-spectra"><?php echo $CAT_SPECTRA_LABEL; ?></div>
           <div class="telemetry-desc">Multi-epoch spectroscopic time series</div>
         </div>
         <div class="telemetry-card">
           <div class="telemetry-label">Photometric Epochs</div>
-          <div class="telemetry-val">673,154</div>
+          <div class="telemetry-val" id="hero-photometry"><?php echo $CAT_PHOTO_LABEL; ?></div>
           <div class="telemetry-desc">Multi-band UV, optical & NIR observations</div>
         </div>
         <div class="telemetry-card">
@@ -725,7 +734,7 @@ function _fmt_field_val($field): string {
         <div class="controls-top-row">
           <div class="search-input-wrap">
             <span class="search-icon">🔍</span>
-            <input type="text" id="catalog-search" class="catalog-search-input" placeholder="Search 110,000+ supernovae by name, alias, type, discoverer, host (e.g. SN2026, Pinwheel, Type Ia)..." autocomplete="off" spellcheck="false">
+            <input type="text" id="catalog-search" class="catalog-search-input" placeholder="Search <?php echo $CAT_TOTAL_LABEL; ?>+ supernovae by name, alias, type, discoverer, host (e.g. SN<?php echo $CAT_YEAR; ?>, Pinwheel, Type Ia)..." autocomplete="off" spellcheck="false">
             <button id="search-clear-btn" class="search-clear-btn" title="Clear search" style="display:none;">✕</button>
           </div>
           <div class="export-actions">

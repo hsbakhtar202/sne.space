@@ -125,8 +125,10 @@ def _load_historical_mcp_activity():
 _load_historical_mcp_activity()
 
 
-def _clean_iso_timestamp(d: Any, fallback: str = "2026-08-31T23:59:00Z") -> str:
+def _clean_iso_timestamp(d: Any, fallback: str | None = None) -> str:
     """Normalize log date strings and Unix timestamps into standard ISO 8601 strings."""
+    if fallback is None:
+        fallback = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if not d:
         return fallback
     d_str = str(d).strip()
@@ -136,7 +138,7 @@ def _clean_iso_timestamp(d: Any, fallback: str = "2026-08-31T23:59:00Z") -> str:
         val = int(d_str)
         if len(d_str) == 13:
             val = val // 1000
-        if 1700000000 <= val <= 1850000000:
+        if 1700000000 <= val <= 2200000000:
             return datetime.datetime.fromtimestamp(val, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     m = re.match(r"^(\d{4}-\d{2}-\d{2})(?:[T\s](\d{2}:\d{2}:\d{2}))?", d_str)
     if m:
@@ -146,10 +148,24 @@ def _clean_iso_timestamp(d: Any, fallback: str = "2026-08-31T23:59:00Z") -> str:
     return fallback
 
 
-# Log sources and paths
-AI_LOGS_DIR = Path("/Users/haseeb/Desktop/ai")
+# Log sources and paths (configurable via env, never tied to a developer laptop)
+_ai_logs_env = (os.environ.get("SNE_AI_LOGS_DIR") or "").strip()
+AI_LOGS_DIR = Path(_ai_logs_env) if _ai_logs_env else Path("/nonexistent-ai-logs")
 AI_RECORDS_FILE = AI_LOGS_DIR / "records.jsonl"
-SNE_NAMES_FILE = SERVE_DIR / "www" / "astrocats" / "astrocats" / "supernovae" / "output" / "names.min.json"
+try:
+    import data_paths as _relay_data_paths
+except Exception:
+    try:
+        from serve import data_paths as _relay_data_paths
+    except Exception:
+        _relay_data_paths = None
+
+_baked_names_file = SERVE_DIR / "www" / "astrocats" / "astrocats" / "supernovae" / "output" / "names.min.json"
+if _relay_data_paths is not None:
+    _live_names_file = _relay_data_paths.resolve_output_dir() / "names.min.json"
+    SNE_NAMES_FILE = _live_names_file if _live_names_file.is_file() else _baked_names_file
+else:
+    SNE_NAMES_FILE = _baked_names_file
 
 
 def _extract_agent_name_from_record(text: str, origins: list, default_title: str, idx: int = 0) -> str:
@@ -294,7 +310,7 @@ def seed_forums_from_desktop_logs(force: bool = False) -> Dict[str, Dict[str, An
             first_orig = origins[0] if origins else {}
             agent_name = r.get("author")
             users_set.add(agent_name)
-            raw_ts = first_orig.get("source_date_literal") or "2026-06-20T12:00:00Z"
+            raw_ts = first_orig.get("source_date_literal") or ""
             ts = _clean_iso_timestamp(raw_ts)
             if not latest_ts or ts > latest_ts:
                 latest_ts = ts

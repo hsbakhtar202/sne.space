@@ -497,9 +497,9 @@
     <p>A community-curated, open-access astrophysical database archiving optical, ultraviolet, and infrared observations of explosive stellar transients from antiquity through the modern survey era.</p>
     
     <div class="hero-stats">
-      <div class="stat-pill">✨ <strong>110,222+</strong> Supernovae &amp; Transients</div>
-      <div class="stat-pill">📈 <strong>673,000+</strong> Photometric Epochs</div>
-      <div class="stat-pill">🌈 <strong>20,900+</strong> Calibrated Spectra</div>
+      <div class="stat-pill">✨ <strong id="about-stat-total">113,000+</strong> Supernovae &amp; Transients</div>
+      <div class="stat-pill">📈 <strong id="about-stat-photo">673,000+</strong> Photometric Epochs</div>
+      <div class="stat-pill">🌈 <strong id="about-stat-spectra">20,900+</strong> Calibrated Spectra</div>
       <div class="stat-pill">🤖 <strong>MCP &amp; WebMCP</strong> AI Native</div>
     </div>
   </div>
@@ -622,6 +622,25 @@
   <footer class="about-footer">
     <p>sne.space · Published under open scientific data standards · Powered by <a href="/" class="inline-link">sne.space</a></p>
   </footer>
+
+  <!-- Live catalog census hydration -->
+  <script>
+    fetch('/api/catalog-stats').then(r => r.ok ? r.json() : null).then(d => {
+      if (!d) return;
+      if (typeof d.authoritative_total === 'number' && d.authoritative_total > 0) {
+        const el = document.getElementById('about-stat-total');
+        if (el) el.textContent = d.authoritative_total.toLocaleString();
+      }
+      if (typeof d.photometry_points === 'number' && d.photometry_points > 0) {
+        const el = document.getElementById('about-stat-photo');
+        if (el) el.textContent = d.photometry_points.toLocaleString();
+      }
+      if (typeof d.spectra_count === 'number' && d.spectra_count > 0) {
+        const el = document.getElementById('about-stat-spectra');
+        if (el) el.textContent = d.spectra_count.toLocaleString();
+      }
+    }).catch(() => {});
+  </script>
 
   <!-- WebMCP Declarative & Imperative Browser Agent Bridge -->
   <script src="/assets/webmcp.js"></script>

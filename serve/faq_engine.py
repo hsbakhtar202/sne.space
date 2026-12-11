@@ -8,6 +8,7 @@ pages, Schema.org FAQPage / Article structured data, and in-depth story articles
 """
 from __future__ import annotations
 
+import datetime
 import json
 import math
 import re
@@ -1642,6 +1643,9 @@ def build_article_jsonld(
         keywords.append(host)
     keywords_json = json.dumps(keywords)
 
+    fallback_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    pub_date = discoverdate.replace("/", "-") if discoverdate and discoverdate != "—" else fallback_date
+
     jsonld = f"""  <script type="application/ld+json">
   {{
     "@context": "https://schema.org",
@@ -1649,7 +1653,7 @@ def build_article_jsonld(
     "headline": "{clean_headline}",
     "description": "{clean_desc}",
     "url": "https://sne.space/sne/{encoded_name}/story",
-    "datePublished": "{discoverdate if discoverdate != '—' else '2023-01-01'}",
+    "datePublished": "{pub_date}",
     "articleSection": {sections_json},
     "keywords": {keywords_json},
     "author": {{

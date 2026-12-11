@@ -1099,6 +1099,86 @@ class CatalogStore:
             "db_path": str(self.db_path),
         }
 
+    def census(self) -> dict[str, Any]:
+        """Authoritative aggregate counts from the published SQLite table.
+
+        Cached per DB generation + inode so repeated API/homepage reads are O(1)
+        while automatically refreshing after every ingest or rebuild.
+        """
+        if not self._ready:
+            return {
+                "ready": False,
+                "events": 0,
+                "events_with_photometry": 0,
+                "events_with_spectra": 0,
+                "photometry_points": 0,
+                "spectra_count": 0,
+                "latest_discovery_date": "",
+            }
+        cur_gen = _current_db_generation(self.db_path)
+        try:
+            st = self.db_path.stat()
+            cur_sig = (cur_gen, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            cur_sig = (cur_gen, None, 0, 0)
+
+        cached = getattr(self, "_census_cache", None)
+        if cached is not None and cached[0] == cur_sig:
+            return dict(cached[1])
+
+        try:
+            row = self._conn().execute(
+                """
+                SELECT
+                    COUNT(*) AS events,
+                    COALESCE(SUM(CASE WHEN phot > 0 THEN 1 ELSE 0 END), 0) AS events_with_photometry,
+                    COALESCE(SUM(CASE WHEN spec > 0 THEN 1 ELSE 0 END), 0) AS events_with_spectra,
+                    COALESCE(SUM(phot), 0) AS photometry_points,
+                    COALESCE(SUM(spec), 0) AS spectra_count,
+                    COALESCE(MAX(CASE WHEN sort_date GLOB '[12][0-9][0-9][0-9]/[01][0-9]/[0-3][0-9]*' THEN sort_date ELSE NULL END), '') AS latest_sort_date
+                FROM events
+                """
+            ).fetchone()
+            latest_raw = str(row["latest_sort_date"] or "").strip() if row else ""
+            latest_date = latest_raw[:10].replace("/", "-") if len(latest_raw) >= 10 else latest_raw.replace("/", "-")
+            result = {
+                "ready": True,
+                "events": int(row["events"] or 0) if row else 0,
+                "events_with_photometry": int(row["events_with_photometry"] or 0) if row else 0,
+                "events_with_spectra": int(row["events_with_spectra"] or 0) if row else 0,
+                "photometry_points": int(row["photometry_points"] or 0) if row else 0,
+                "spectra_count": int(row["spectra_count"] or 0) if row else 0,
+                "latest_discovery_date": latest_date,
+            }
+            self._census_cache = (cur_sig, result)
+            return dict(result)
+        except sqlite3.Error:
+            return {
+                "ready": False,
+                "events": 0,
+                "events_with_photometry": 0,
+                "events_with_spectra": 0,
+                "photometry_points": 0,
+                "spectra_count": 0,
+                "latest_discovery_date": "",
+            }
+
+    def iter_sitemap_rows(self) -> list[tuple[str, str, int, str]]:
+        """Return lightweight (name, date, phot_count, claimed_type) tuples for sitemap generation."""
+        if not self._ready:
+            return []
+        try:
+            rows = self._conn().execute(
+                "SELECT name, date, phot, type FROM events"
+            ).fetchall()
+            return [
+                (str(r["name"] or ""), str(r["date"] or ""), int(r["phot"] or 0), str(r["type"] or ""))
+                for r in rows
+                if r["name"]
+            ]
+        except sqlite3.Error:
+            return []
+
     def upsert_catalog_items(self, items: Iterable[dict[str, Any]]) -> int:
         """Incrementally replace catalog rows without a full 110k rebuild.
 

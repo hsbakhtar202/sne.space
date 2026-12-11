@@ -643,17 +643,27 @@ def _runtime_dir() -> Path:
     return runtime_write_path("recent-events.json").parent
 
 
+def _resolve_output_file(rel: str) -> Path | None:
+    """Resolve an output archive file under live DATA_OUT first, then baked WWW fallback."""
+    for base in (DATA_OUT, WWW / "astrocats/astrocats/supernovae/output"):
+        cand = base / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _write_authoritative_catalog_stats() -> Path:
-    """Persist the authoritative catalog snapshot (total + revision) to the runtime
-    dir so the PHP homepage renders the SAME number /api/transients serves. Returns
-    the path written. Counting semantics: total = number of catalog events (rows)
-    in the published CatalogStore at the current publish_revision."""
+    """Persist the authoritative catalog snapshot (total, census, revision) to the
+    runtime dir so the PHP homepage and /statistics/ render the SAME live numbers
+    /api/transients serves. Returns the path written."""
     total = 0
     revision = 0
+    census: dict = {}
     try:
         store = _get_catalog_store(rebuild_if_stale=False)
         if store is not None:
-            ev = store.stats().get("events")
+            census = store.census()
+            ev = census.get("events") or store.stats().get("events")
             total = int(ev) if ev is not None else 0
             from ingest.catalog_publish import authoritative_publish_revision_high_water
             revision = int(authoritative_publish_revision_high_water(catalog_db=store.db_path) or 0)
@@ -661,6 +671,11 @@ def _write_authoritative_catalog_stats() -> Path:
         pass
     payload = {
         "total": total,
+        "events_with_photometry": int(census.get("events_with_photometry") or 0),
+        "events_with_spectra": int(census.get("events_with_spectra") or 0),
+        "photometry_points": int(census.get("photometry_points") or 0),
+        "spectra_count": int(census.get("spectra_count") or 0),
+        "latest_discovery_date": str(census.get("latest_discovery_date") or ""),
         "publish_revision": revision,
         "updated_at": round(time.time(), 3),
         "source": "catalog_store",
@@ -720,17 +735,39 @@ def _invalidate_page_cache() -> None:
     _PAGE_CACHE.clear()
 
 
-@lru_cache(maxsize=1)
+_NAMES_MAPS_CACHE: tuple[tuple, dict, dict] | None = None
+_NAMES_MAPS_LOCK = threading.Lock()
+
+
 def _names_maps() -> tuple[dict, dict]:
-    names = {}
-    names_by = {}
-    p = WWW / "astrocats/astrocats/supernovae/output/names.min.json"
-    pb = WWW / "astrocats/astrocats/supernovae/output/names-by.min.json"
-    if p.is_file():
-        names = json.loads(p.read_text())
-    if pb.is_file():
-        names_by = json.loads(pb.read_text())
-    return names, names_by
+    """Load names.min.json and names-by.min.json from live DATA_OUT (with baked fallback),
+    reloading automatically whenever either file's mtime/size changes."""
+    global _NAMES_MAPS_CACHE
+    p = _resolve_output_file("names.min.json")
+    pb = _resolve_output_file("names-by.min.json")
+    sig = (
+        str(p) if p else "",
+        p.stat().st_mtime_ns if p and p.is_file() else 0,
+        str(pb) if pb else "",
+        pb.stat().st_mtime_ns if pb and pb.is_file() else 0,
+    )
+    with _NAMES_MAPS_LOCK:
+        if _NAMES_MAPS_CACHE is not None and _NAMES_MAPS_CACHE[0] == sig:
+            return _NAMES_MAPS_CACHE[1], _NAMES_MAPS_CACHE[2]
+        names: dict = {}
+        names_by: dict = {}
+        if p and p.is_file():
+            try:
+                names = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                names = {}
+        if pb and pb.is_file():
+            try:
+                names_by = json.loads(pb.read_text(encoding="utf-8"))
+            except Exception:
+                names_by = {}
+        _NAMES_MAPS_CACHE = (sig, names, names_by)
+        return names, names_by
 
 
 def _normalize_event_name(eventname: str) -> str:
@@ -1067,16 +1104,19 @@ def _find_event_file(raw_name: str) -> tuple[str | None, Path | None]:
     return _fetch_remote_event(norm)
 
 
-@lru_cache(maxsize=1)
 def _catalog_csv_bytes() -> bytes:
-    csv_file = WWW / "astrocats/astrocats/supernovae/output/catalog.csv"
-    if csv_file.is_file():
+    csv_file = _resolve_output_file("catalog.csv")
+    if csv_file and csv_file.is_file():
         return csv_file.read_bytes()
-    cat_file = WWW / "astrocats/astrocats/supernovae/output/catalog.min.json"
-    if not cat_file.is_file():
+    cat_file = _resolve_output_file("catalog.min.json")
+    cat_gz = _resolve_output_file("catalog.min.json.gz")
+    if cat_file and cat_file.is_file():
+        with open(cat_file, "r", encoding="utf-8") as f:
+            cat = json.load(f)
+    elif cat_gz and cat_gz.is_file():
+        cat = json.loads(gzip.decompress(cat_gz.read_bytes()).decode("utf-8"))
+    else:
         return b""
-    with open(cat_file, "r", encoding="utf-8") as f:
-        cat = json.load(f)
     cols = ["name", "claimedtype", "discoverdate", "maxdate", "maxappmag", "ra", "dec", "discoverer"]
     out = io.StringIO()
     writer = csv.writer(out)
@@ -1093,7 +1133,7 @@ def _catalog_csv_bytes() -> bytes:
         writer.writerow(vals)
     data = out.getvalue().encode("utf-8")
     try:
-        csv_file.write_bytes(data)
+        (DATA_OUT / "catalog.csv").write_bytes(data)
     except Exception:
         pass
     return data
@@ -2283,9 +2323,8 @@ def _load_event_meta(path: Path | None, name: str) -> dict:
 def _authoritative_catalog_stats() -> dict:
     """Single authoritative snapshot of catalog statistics from CatalogStore.
 
-    Homepage totals, /api/transients totals, and pagination should all derive from
-    this same revision snapshot so they never disagree. Reports the publish
-    revision and an update timestamp for cache freshness.
+    Homepage totals, /statistics/, /api/transients totals, and pagination all
+    derive from this same revision snapshot so they never disagree.
     """
     import time as _t
 
@@ -2293,11 +2332,13 @@ def _authoritative_catalog_stats() -> dict:
     revision = 0
     db_ok = False
     total = 0
+    census: dict = {}
     try:
         store = _get_catalog_store(rebuild_if_stale=False)
         if store is not None:
             db_ok = True
-            ev = store.stats().get("events")
+            census = store.census()
+            ev = census.get("events") or store.stats().get("events")
             total = int(ev) if ev is not None else 0
             from ingest.catalog_publish import authoritative_publish_revision_high_water
             revision = int(authoritative_publish_revision_high_water(catalog_db=store.db_path) or 0)
@@ -2305,6 +2346,11 @@ def _authoritative_catalog_stats() -> dict:
         pass
     return {
         "authoritative_total": total if db_ok else None,
+        "events_with_photometry": int(census.get("events_with_photometry") or 0) if db_ok else None,
+        "events_with_spectra": int(census.get("events_with_spectra") or 0) if db_ok else None,
+        "photometry_points": int(census.get("photometry_points") or 0) if db_ok else None,
+        "spectra_count": int(census.get("spectra_count") or 0) if db_ok else None,
+        "latest_discovery_date": str(census.get("latest_discovery_date") or "") if db_ok else None,
         "publish_revision": revision,
         "updated_at": round(now, 3),
         "source": "catalog_store" if db_ok else "catalog_db_unavailable",
@@ -4506,7 +4552,24 @@ class Handler(SimpleHTTPRequestHandler):
         if path in ("/.well-known/ard.json", "/.well-known/ard"):
             f_ard = WWW / ".well-known/ard.json"
             if f_ard.is_file():
-                self._send(200, "application/json; charset=utf-8", f_ard.read_bytes(), {"Cache-Control": "public, max-age=3600"})
+                try:
+                    ard_obj = json.loads(f_ard.read_text(encoding="utf-8"))
+                    stats = _authoritative_catalog_stats()
+                    iso_now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    live_total = stats.get("authoritative_total")
+                    for entry in ard_obj.get("entries", []):
+                        if isinstance(entry, dict):
+                            entry["updatedAt"] = iso_now
+                            if live_total and isinstance(entry.get("description"), str):
+                                entry["description"] = re.sub(
+                                    r"\b\d{2,3},\d{3}\+\s+supernovae",
+                                    f"{int(live_total):,}+ supernovae",
+                                    entry["description"],
+                                )
+                    body = json.dumps(ard_obj, indent=2).encode("utf-8")
+                except Exception:
+                    body = f_ard.read_bytes()
+                self._send(200, "application/json; charset=utf-8", body, {"Cache-Control": "public, max-age=3600"})
                 return
         if path in ("/.well-known/agent-card.json", "/.well-known/agent-card"):
             f_ac = WWW / ".well-known/agent-card.json"
@@ -4887,7 +4950,7 @@ class Handler(SimpleHTTPRequestHandler):
                     "Content-Disposition": 'inline; filename="catalog.csv"'
                 })
                 return
-            cat_file = WWW / "astrocats/astrocats/supernovae/output/catalog.min.json"
+            cat_file = _resolve_output_file("catalog.min.json")
             live = _catalog_for_table()
             if live is not None:
                 raw_body, gz_body = live
@@ -4899,10 +4962,10 @@ class Handler(SimpleHTTPRequestHandler):
                 else:
                     self._send(200, "application/json; charset=utf-8", raw_body)
                 return
-            if cat_file.is_file():
+            if cat_file and cat_file.is_file():
                 accept_encoding = self.headers.get("Accept-Encoding", "")
-                cat_gz = WWW / "astrocats/astrocats/supernovae/output/catalog.min.json.gz"
-                if "gzip" in accept_encoding and cat_gz.is_file():
+                cat_gz = _resolve_output_file("catalog.min.json.gz")
+                if "gzip" in accept_encoding and cat_gz and cat_gz.is_file():
                     data = cat_gz.read_bytes()
                     self._send(200, "application/json; charset=utf-8", data, {
                         "Content-Encoding": "gzip"
@@ -5318,11 +5381,11 @@ def _catalog_for_table() -> tuple[bytes, bytes] | None:
     rewriting the 110k-object ``catalog.min.json``.
     """
     global _LIVE_CATALOG
-    base = WWW / "astrocats/astrocats/supernovae/output/catalog.min.json"
-    base_gz = WWW / "astrocats/astrocats/supernovae/output/catalog.min.json.gz"
+    base = _resolve_output_file("catalog.min.json")
+    base_gz = _resolve_output_file("catalog.min.json.gz")
     recent = _runtime_asset("recent-catalog.min.json")
     published = _runtime_asset("published-updates.min.json")
-    if not base.is_file() and not base_gz.is_file():
+    if (not base or not base.is_file()) and (not base_gz or not base_gz.is_file()):
         return None
     stamp = (
         (recent.stat().st_mtime if recent.is_file() else 0.0),
@@ -5331,7 +5394,7 @@ def _catalog_for_table() -> tuple[bytes, bytes] | None:
     with _LIVE_CATALOG_LOCK:
         if _LIVE_CATALOG and _LIVE_CATALOG[0] == stamp:
             return _LIVE_CATALOG[1], _LIVE_CATALOG[2]
-        raw = base.read_bytes() if base.is_file() else gzip.decompress(base_gz.read_bytes())
+        raw = base.read_bytes() if (base and base.is_file()) else gzip.decompress(base_gz.read_bytes())
         raw = raw.lstrip()
         if recent.is_file() and raw.startswith(b"["):
             extra = recent.read_text(encoding="utf-8").strip()

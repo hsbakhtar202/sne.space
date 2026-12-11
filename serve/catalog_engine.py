@@ -25,7 +25,24 @@ from typing import Any, Optional
 logger = logging.getLogger("sne.catalog")
 
 WWW = Path(__file__).resolve().parent / "www"
-SUPERNOVAE_OUTPUT = WWW / "astrocats/astrocats/supernovae/output"
+_BAKED_SUPERNOVAE_OUTPUT = WWW / "astrocats/astrocats/supernovae/output"
+
+
+def _resolve_supernovae_output() -> Path:
+    try:
+        from data_paths import resolve_output_dir  # noqa: PLC0415
+    except ImportError:
+        try:
+            from .data_paths import resolve_output_dir  # noqa: PLC0415
+        except ImportError:
+            return _BAKED_SUPERNOVAE_OUTPUT
+    try:
+        return resolve_output_dir()
+    except Exception:
+        return _BAKED_SUPERNOVAE_OUTPUT
+
+
+SUPERNOVAE_OUTPUT = _resolve_supernovae_output()
 SNE_RECENT_DIR = SUPERNOVAE_OUTPUT / "sne-2025-2029"
 
 # ``recent-catalog.min.json`` is mutable runtime data: rewritten by the sync below
@@ -463,8 +480,9 @@ class CatalogEngine:
             items_by_name: dict[str, dict[str, Any]] = {}
 
             # 1. First ingest all events in modern era directory (sne-2025-2029)
-            if SNE_RECENT_DIR.is_dir():
-                for p in SNE_RECENT_DIR.glob("*.json"):
+            recent_dir = SUPERNOVAE_OUTPUT / "sne-2025-2029"
+            if recent_dir.is_dir():
+                for p in recent_dir.glob("*.json"):
                     try:
                         data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
                         name = list(data.keys())[0]
@@ -476,9 +494,10 @@ class CatalogEngine:
                         logger.debug("Failed reading modern event %s: %s", p, exc)
 
             # 2. Ingest recent catalog rows
-            if RECENT_PATH.is_file():
+            recent_path = _runtime_recent_path()
+            if recent_path.is_file():
                 try:
-                    recent_rows = json.loads(RECENT_PATH.read_text(encoding="utf-8"))
+                    recent_rows = json.loads(recent_path.read_text(encoding="utf-8"))
                     for r in recent_rows:
                         name = r.get("name", "")
                         if not name:
@@ -494,6 +513,9 @@ class CatalogEngine:
             # 3. Load master baseline catalog (catalog.min.json or catalog.min.json.gz)
             base_json = SUPERNOVAE_OUTPUT / "catalog.min.json"
             base_gz = SUPERNOVAE_OUTPUT / "catalog.min.json.gz"
+            if not base_json.is_file() and not base_gz.is_file():
+                base_json = _BAKED_SUPERNOVAE_OUTPUT / "catalog.min.json"
+                base_gz = _BAKED_SUPERNOVAE_OUTPUT / "catalog.min.json.gz"
 
             raw_cat: list[dict[str, Any]] = []
             if base_json.is_file():
@@ -916,20 +938,25 @@ class CatalogEngine:
 
 def sync_all_recent_partitions() -> int:
     """Scan sne-2025-2029 and sync into recent-catalog.min.json and names.min.json."""
-    if not SNE_RECENT_DIR.is_dir():
+    recent_dir = SUPERNOVAE_OUTPUT / "sne-2025-2029"
+    if not recent_dir.is_dir():
         return 0
 
     rows: list[tuple[str, dict[str, Any]]] = []
     names_map: dict[str, list[str]] = {}
 
     names_file = SUPERNOVAE_OUTPUT / "names.min.json"
+    if not names_file.is_file():
+        baked_names = _BAKED_SUPERNOVAE_OUTPUT / "names.min.json"
+        if baked_names.is_file():
+            names_file = baked_names
     if names_file.is_file():
         try:
             names_map = json.loads(names_file.read_text(encoding="utf-8"))
         except Exception:
             names_map = {}
 
-    for p in SNE_RECENT_DIR.glob("*.json"):
+    for p in recent_dir.glob("*.json"):
         try:
             data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             name = list(data.keys())[0]

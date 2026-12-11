@@ -6,8 +6,10 @@ into chronological epochs, plus a dedicated story/magazine sitemap index.
 from __future__ import annotations
 
 import datetime
+import gzip
 import json
 import logging
+import sqlite3
 import threading
 import urllib.parse
 from pathlib import Path
@@ -19,24 +21,146 @@ BASE_URL = "https://sne.space"
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CATALOG_PATH = ROOT_DIR / "serve/www/astrocats/astrocats/supernovae/output/catalog.min.json"
 
+try:
+    import data_paths as _data_paths
+except Exception:
+    try:
+        from serve import data_paths as _data_paths
+    except Exception:
+        _data_paths = None
+
 # In-memory byte cache for generated sitemaps
 _CACHE: Dict[str, bytes] = {}
 _CACHE_LOCK = threading.Lock()
-_CACHE_TIMESTAMP: Optional[datetime.date] = None
+_CACHE_KEY: Optional[tuple] = None
+
+
+def _publish_rev_token() -> str:
+    candidates: list[Path] = []
+    if _data_paths is not None:
+        try:
+            candidates.append(_data_paths.runtime_asset_path("publish_revision_seq.txt"))
+        except Exception:
+            pass
+    candidates.append(ROOT_DIR / "serve/www/assets/publish_revision_seq.txt")
+    for p in candidates:
+        try:
+            if p.is_file():
+                return p.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+    return ""
+
+
+def _read_events_from_catalog_db() -> List[Dict]:
+    """Read live event rows directly from the published SQLite CatalogStore."""
+    db_candidates: list[Path] = []
+    if _data_paths is not None:
+        try:
+            db_candidates.append(_data_paths.resolve_runtime_dir() / "catalog.db")
+        except Exception:
+            pass
+    db_candidates.append(ROOT_DIR / "serve/www/assets/catalog.db")
+
+    seen: set[Path] = set()
+    for db_path in db_candidates:
+        try:
+            resolved = db_path.resolve()
+        except OSError:
+            resolved = db_path
+        if resolved in seen or not db_path.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            try:
+                rows = conn.execute("SELECT name, date, phot, type FROM events").fetchall()
+            finally:
+                conn.close()
+            if rows:
+                return [
+                    {
+                        "name": str(r[0]),
+                        "discoverdate": str(r[1] or ""),
+                        "photometry": int(r[2] or 0),
+                        "claimedtype": [{"value": str(r[3])}] if r[3] else [],
+                    }
+                    for r in rows
+                    if r[0]
+                ]
+        except Exception as exc:
+            logger.warning("Failed reading catalog.db for sitemaps (%s): %s", db_path, exc)
+    return []
+
+
+def _load_json_or_gz(path: Path) -> List[Dict]:
+    try:
+        if path.suffix == ".gz":
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                data = json.load(fh)
+        else:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception as exc:
+        logger.warning("Failed reading %s for sitemaps: %s", path, exc)
+        return []
 
 
 def _get_catalog_events() -> List[Dict]:
-    """Load lightweight event summaries from catalog.min.json."""
-    if not CATALOG_PATH.is_file():
-        alt = ROOT_DIR / "vendor/astrocats/astrocats/supernovae/output/catalog.min.json"
-        if alt.is_file():
-            return json.loads(alt.read_text(encoding="utf-8"))
-        return []
-    try:
-        return json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.error("Failed to read catalog.min.json for sitemaps: %s", e)
-        return []
+    """Load lightweight event summaries from live CatalogStore or catalog.min.json(.gz)."""
+    # 1. Preferred: live SQLite CatalogStore (always reflects latest TNS/Rochester ingests)
+    db_events = _read_events_from_catalog_db()
+    if db_events:
+        return db_events
+
+    # 2. Fallback: catalog.min.json or catalog.min.json.gz under SNE_DATA_DIR / baked tree
+    roots: list[Path] = []
+    if _data_paths is not None:
+        try:
+            roots.append(_data_paths.resolve_output_dir())
+        except Exception:
+            pass
+    roots.append(CATALOG_PATH.parent)
+    roots.append(ROOT_DIR / "vendor/astrocats/astrocats/supernovae/output")
+
+    events: List[Dict] = []
+    for root in roots:
+        for fname in ("catalog.min.json", "catalog.min.json.gz"):
+            cand = root / fname
+            if cand.is_file():
+                events = _load_json_or_gz(cand)
+                if events:
+                    break
+        if events:
+            break
+
+    # Merge recent-catalog.min.json when falling back to base archive
+    recent_candidates: list[Path] = []
+    if _data_paths is not None:
+        try:
+            recent_candidates.append(_data_paths.runtime_asset_path("recent-catalog.min.json"))
+        except Exception:
+            pass
+    recent_candidates.append(ROOT_DIR / "serve/www/assets/recent-catalog.min.json")
+
+    by_name: dict[str, Dict] = {}
+    for ev in events:
+        nm = ev.get("name")
+        if isinstance(nm, list) and nm:
+            nm = nm[0].get("value") if isinstance(nm[0], dict) else str(nm[0])
+        if nm:
+            by_name[str(nm)] = ev
+    for rec_path in recent_candidates:
+        if rec_path.is_file():
+            for ev in _load_json_or_gz(rec_path):
+                nm = ev.get("name")
+                if isinstance(nm, list) and nm:
+                    nm = nm[0].get("value") if isinstance(nm[0], dict) else str(nm[0])
+                if nm:
+                    by_name[str(nm)] = ev
+            break
+
+    return list(by_name.values()) if by_name else events
 
 
 def _extract_year(event: Dict) -> int:
@@ -164,13 +288,28 @@ def build_sitemaps() -> Dict[str, bytes]:
     return results
 
 
+def invalidate_sitemap_cache() -> None:
+    """Clear cached sitemap XML bytes."""
+    global _CACHE, _CACHE_KEY
+    with _CACHE_LOCK:
+        _CACHE = {}
+        _CACHE_KEY = None
+
+
 def get_sitemap(filename: str) -> Optional[bytes]:
-    """Retrieve sitemap bytes from memory cache, refreshing daily."""
-    global _CACHE, _CACHE_TIMESTAMP
+    """Retrieve sitemap bytes from memory cache, refreshing daily or on publish revision changes."""
+    global _CACHE, _CACHE_KEY
     today = datetime.date.today()
+    cache_key = (today, _publish_rev_token())
     clean_name = filename.lstrip("/")
     with _CACHE_LOCK:
-        if not _CACHE or _CACHE_TIMESTAMP != today:
-            _CACHE = build_sitemaps()
-            _CACHE_TIMESTAMP = today
+        if not _CACHE or _CACHE_KEY != cache_key:
+            built = build_sitemaps()
+            # Never poison the cache with an empty 0-URL sitemap while DB is still initializing
+            has_urls = any(
+                b"<loc>" in v for k, v in built.items() if k != "sitemap.xml"
+            )
+            if has_urls or not _CACHE:
+                _CACHE = built
+                _CACHE_KEY = cache_key if has_urls else None
         return _CACHE.get(clean_name)

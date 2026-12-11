@@ -1,9 +1,44 @@
 """Render the sne.space Developer & API Documentation Page."""
 from __future__ import annotations
 
+import datetime
+import json
+from pathlib import Path
+
+try:
+    import data_paths as _data_paths
+except Exception:
+    try:
+        from serve import data_paths as _data_paths
+    except Exception:
+        _data_paths = None
+
+
+def _live_catalog_label() -> tuple[str, int]:
+    year = datetime.datetime.now(datetime.timezone.utc).year
+    candidates: list[Path] = []
+    if _data_paths is not None:
+        try:
+            candidates.append(_data_paths.resolve_runtime_dir() / "catalog-stats.json")
+        except Exception:
+            pass
+    candidates.append(Path(__file__).resolve().parent / "www/assets/catalog-stats.json")
+    for p in candidates:
+        try:
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8"))
+                tot = int(d.get("total") or 0)
+                if tot > 0:
+                    return f"{tot:,}", year
+        except Exception:
+            continue
+    return "113,000+", year
+
+
 def render_api_docs_page() -> str:
     """Return standalone HTML for the interactive API Documentation page."""
-    return """<!DOCTYPE html>
+    cat_total, cur_year = _live_catalog_label()
+    html = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <!-- Google tag (gtag.js) -->
@@ -461,3 +496,7 @@ curl -s https://sne.space/api/stats | jq .</code>
 </body>
 </html>
 """
+    return (
+        html.replace("110,000+", f"{cat_total}+")
+        .replace("from 1000 AD to 2026+.", f"from 1000 AD to {cur_year}+.")
+    )

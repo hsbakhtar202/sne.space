@@ -1,8 +1,41 @@
 """Render the Master Frequently Asked Questions (FAQ) Page for sne.space."""
 from __future__ import annotations
 
+import datetime
 import json
+from pathlib import Path
 from typing import Dict, List, Tuple
+
+try:
+    import data_paths as _data_paths
+except Exception:
+    try:
+        from serve import data_paths as _data_paths
+    except Exception:
+        _data_paths = None
+
+
+def _live_catalog_label() -> tuple[str, int]:
+    """Return formatted live catalog total (e.g. '113,457') and current UTC year."""
+    year = datetime.datetime.now(datetime.timezone.utc).year
+    candidates: list[Path] = []
+    if _data_paths is not None:
+        try:
+            candidates.append(_data_paths.resolve_runtime_dir() / "catalog-stats.json")
+        except Exception:
+            pass
+    candidates.append(Path(__file__).resolve().parent / "www/assets/catalog-stats.json")
+    for p in candidates:
+        try:
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8"))
+                tot = int(d.get("total") or 0)
+                if tot > 0:
+                    return f"{tot:,}", year
+        except Exception:
+            continue
+    return "113,000+", year
+
 
 FAQ_CATEGORIES: List[Tuple[str, str, List[Dict[str, str]]]] = [
     (
@@ -11,7 +44,7 @@ FAQ_CATEGORIES: List[Tuple[str, str, List[Dict[str, str]]]] = [
         [
             {
                 "q": "What is the sne.space (sne.space)?",
-                "a": "sne.space is an open-access, community-curated astrophysical repository containing comprehensive data for over 110,222 supernovae and cosmic transients from 1000 AD to 2026+. It unifies multi-band optical, ultraviolet, and infrared light curves, calibrated spectra, host galaxy associations, cosmological distance parameters, and NASA ADS literature citations into a single standardized schema."
+                "a": "sne.space is an open-access, community-curated astrophysical repository containing comprehensive data for over {CAT_TOTAL} supernovae and cosmic transients from 1000 AD to {CUR_YEAR}+. It unifies multi-band optical, ultraviolet, and infrared light curves, calibrated spectra, host galaxy associations, cosmological distance parameters, and NASA ADS literature citations into a single standardized schema."
             },
             {
                 "q": "Why was sne.space restored and modernized?",
@@ -51,7 +84,7 @@ FAQ_CATEGORIES: List[Tuple[str, str, List[Dict[str, str]]]] = [
             },
             {
                 "q": "Does sne.space support coordinate cone search (IVOA standard)?",
-                "a": "Yes! sne.space implements an IVOA Simple Cone Search endpoint at /api/cone?RA={deg}&DEC={deg}&SR={deg}&format=votable (or format=json). It runs against a spatial 3D Cartesian index over 110,000+ catalog objects, returning sub-millisecond coordinate cross-matches."
+                "a": "Yes! sne.space implements an IVOA Simple Cone Search endpoint at /api/cone?RA={deg}&DEC={deg}&SR={deg}&format=votable (or format=json). It runs against a spatial 3D Cartesian index over {CAT_TOTAL} catalog objects, returning sub-millisecond coordinate cross-matches."
             },
             {
                 "q": "How can I retrieve high-resolution optical cutouts of host galaxies?",
@@ -92,15 +125,16 @@ FAQ_CATEGORIES: List[Tuple[str, str, List[Dict[str, str]]]] = [
 
 def render_faq_page() -> str:
     """Render the master FAQ hub HTML with Schema.org FAQPage JSON-LD."""
+    cat_total, cur_year = _live_catalog_label()
     all_faqs = []
     category_blocks = []
 
     for cat_title, cat_sub, questions in FAQ_CATEGORIES:
         item_htmls = []
         for q_item in questions:
-            all_faqs.append(q_item)
             q = q_item["q"]
-            a = q_item["a"]
+            a = q_item["a"].replace("{CAT_TOTAL}", cat_total).replace("{CUR_YEAR}", str(cur_year))
+            all_faqs.append({"q": q, "a": a})
             item_htmls.append(f"""
             <details class="faq-item">
               <summary class="faq-question">{q}</summary>
@@ -377,14 +411,14 @@ def render_faq_page() -> str:
           tool-name="search_supernovae" 
           toolaction="submit"
           tool-action="submit"
-          tooldescription="Search 110,000+ supernovae and transients by IAU designation, name, or survey alias" 
-          tool-description="Search 110,000+ supernovae and transients by IAU designation, name, or survey alias" 
+          tooldescription="Search {cat_total}+ supernovae and transients by IAU designation, name, or survey alias" 
+          tool-description="Search {cat_total}+ supernovae and transients by IAU designation, name, or survey alias" 
           toolschema='{{"type":"object","properties":{{"q":{{"type":"string","description":"Supernova designation, IAU name, or survey alias"}}}},"required":["q"]}}' 
           tool-schema='{{"type":"object","properties":{{"q":{{"type":"string","description":"Supernova designation, IAU name, or survey alias"}}}},"required":["q"]}}' 
           toolautosubmit 
           tool-autosubmit 
           role="search">
-      <input type="text" name="q" placeholder="Search 110,000+ transients..." autocomplete="off" 
+      <input type="text" name="q" placeholder="Search {cat_total}+ transients..." autocomplete="off" 
              toolparamtitle="supernova_query" 
              tool-param-title="supernova_query" 
              toolparamdescription="Supernova name, IAU designation (e.g. SN2023ixf, SN 1987A), or survey alias" 
