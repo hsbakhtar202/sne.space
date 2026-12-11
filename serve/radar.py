@@ -11,6 +11,8 @@ import json
 import math
 import os
 import re
+import sqlite3
+import threading
 import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -31,7 +33,6 @@ except Exception:
 
 ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_OUTPUT_ROOT = ROOT / "serve/www/astrocats/astrocats/supernovae/output"
-_RECENT_EPOCHS = ("sne-2025-2029", "sne-2020-2024")
 
 # Observatory presets
 OBSERVATORIES = {
@@ -41,15 +42,35 @@ OBSERVATORIES = {
     "lapalma": {"name": "Roque de los Muchachos (La Palma)", "lat": 28.760, "lon": -17.881, "tz": 0},
 }
 
+_SCAN_LOCK = threading.Lock()
 _RADAR_CACHE: list[dict[str, Any]] = []
 _RADAR_CACHE_KEY: tuple[Any, ...] | None = None
+_RADAR_CACHE_REV: str = ""
 _LAST_SCAN_TIME: float = 0.0
-_CACHE_TTL_SECONDS: float = 120.0
+_CACHE_TTL_SECONDS: float = 300.0
+_CACHE_MIN_REFRESH_SECONDS: float = 60.0
 _DEFAULT_MAX_AGE_DAYS: int = 180
 
 
-def _get_sne_dirs() -> list[Path]:
-    """Resolve live corpus epoch directories via SNE_DATA_DIR / data_paths."""
+def _active_epoch_names(now_ts: float, max_age_days: int) -> tuple[str, ...]:
+    """Return ONLY 5-year epoch directory names that can contain events within max_age_days.
+
+    Avoids scanning ~50,000 extinguished 2020-2024 JSON files on every Radar refresh.
+    """
+    now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    cutoff_dt = now_dt - timedelta(days=max_age_days + 30)
+    epochs: list[str] = []
+    for yr in range(now_dt.year, cutoff_dt.year - 1, -1):
+        start = (yr // 5) * 5
+        ep = f"sne-{start}-{start + 4}"
+        if ep not in epochs:
+            epochs.append(ep)
+    return tuple(epochs) or ("sne-2025-2029",)
+
+
+def _get_sne_dirs(now_ts: float | None = None, max_age_days: int = _DEFAULT_MAX_AGE_DAYS) -> list[Path]:
+    """Resolve live active-epoch corpus directories via SNE_DATA_DIR / data_paths."""
+    epochs = _active_epoch_names(now_ts if now_ts is not None else time.time(), max_age_days)
     roots: list[Path] = []
     if _data_paths is not None:
         try:
@@ -60,10 +81,55 @@ def _get_sne_dirs() -> list[Path]:
         roots.append(_DEFAULT_OUTPUT_ROOT)
 
     for root in roots:
-        dirs = [root / ep for ep in _RECENT_EPOCHS if (root / ep).is_dir()]
+        dirs = [root / ep for ep in epochs if (root / ep).is_dir()]
         if dirs:
             return dirs
-    return [roots[0] / ep for ep in _RECENT_EPOCHS]
+    return [roots[0] / ep for ep in epochs]
+
+
+def _recent_event_files_from_db(sne_dirs: list[Path], now_ts: float, max_age_days: int) -> list[Path] | None:
+    """Use indexed SQLite catalog.db to pinpoint only recent event JSON files (<5ms).
+
+    Returns None if catalog.db is unavailable or does not point to files in sne_dirs
+    (for example in isolated unit tests with SNE_DATA_DIR only), falling back to a
+    year-filtered directory scan of the active epoch directory.
+    """
+    db_candidates: list[Path] = []
+    if _data_paths is not None:
+        try:
+            db_candidates.append(_data_paths.resolve_runtime_dir() / "catalog.db")
+        except Exception:
+            pass
+    db_candidates.append(ROOT / "serve/www/assets/catalog.db")
+
+    cutoff_str = (datetime.fromtimestamp(now_ts, tz=timezone.utc) - timedelta(days=max_age_days + 7)).strftime("%Y/%m/%d")
+    for db_path in db_candidates:
+        if not db_path.is_file():
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+            try:
+                rows = conn.execute(
+                    "SELECT name FROM events WHERE sort_date >= ? ORDER BY sort_date DESC LIMIT 2000",
+                    (cutoff_str,),
+                ).fetchall()
+            finally:
+                conn.close()
+            if not rows:
+                return None
+            matched: list[Path] = []
+            for (nm,) in rows:
+                safe = str(nm).replace("/", "_")
+                for d in sne_dirs:
+                    cand = d / f"{safe}.json"
+                    if cand.is_file():
+                        matched.append(cand)
+                        break
+            if matched:
+                return matched
+        except Exception:
+            continue
+    return None
 
 
 def _publish_revision_token() -> str:
@@ -86,10 +152,12 @@ def _publish_revision_token() -> str:
 
 def invalidate_radar_cache() -> None:
     """Clear the in-memory radar scan cache."""
-    global _RADAR_CACHE, _RADAR_CACHE_KEY, _LAST_SCAN_TIME
-    _RADAR_CACHE = []
-    _RADAR_CACHE_KEY = None
-    _LAST_SCAN_TIME = 0.0
+    global _RADAR_CACHE, _RADAR_CACHE_KEY, _RADAR_CACHE_REV, _LAST_SCAN_TIME
+    with _SCAN_LOCK:
+        _RADAR_CACHE = []
+        _RADAR_CACHE_KEY = None
+        _RADAR_CACHE_REV = ""
+        _LAST_SCAN_TIME = 0.0
 
 
 def _extract_fallback_mag_point(ev: dict[str, Any], disc_mjd: float | None) -> list[dict[str, Any]]:
@@ -125,25 +193,60 @@ def _extract_fallback_mag_point(ev: dict[str, Any], disc_mjd: float | None) -> l
     return []
 
 
-def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE_DAYS) -> list[dict[str, Any]]:
-    """Scan recent supernova catalogs and build lightweight radar records."""
-    global _RADAR_CACHE, _RADAR_CACHE_KEY, _LAST_SCAN_TIME
+def _collect_candidate_files(sne_dirs: list[Path], now_ts: float, max_age_days: int) -> list[Path]:
+    """Return candidate JSON files for Radar, preferring O(recent) SQLite lookup."""
+    db_files = _recent_event_files_from_db(sne_dirs, now_ts, max_age_days)
+    if db_files is not None:
+        return db_files
 
-    now = time.time()
-    sne_dirs = _get_sne_dirs()
-    rev_token = _publish_revision_token()
-    cache_key = (tuple(str(d) for d in sne_dirs), max_age_days, rev_token)
-    if _RADAR_CACHE and _RADAR_CACHE_KEY == cache_key and (now - _LAST_SCAN_TIME) < _CACHE_TTL_SECONDS:
-        return _RADAR_CACHE[:limit]
-
-    all_records: list[dict[str, Any]] = []
-    recent_records: list[dict[str, Any]] = []
-    now_mjd = 40587.0 + now / 86400.0
-
+    cutoff_year = (datetime.fromtimestamp(now_ts, tz=timezone.utc) - timedelta(days=max_age_days + 30)).year
+    out: list[Path] = []
     for sne_dir in sne_dirs:
         if not sne_dir.is_dir():
             continue
         for f in sne_dir.glob("*.json"):
+            # Fast filename year pre-filter (e.g. skip SN2025* once cutoff_year is 2026)
+            m = re.match(r"^(?:SN|AT)(\d{4})", f.stem)
+            if m and int(m.group(1)) < cutoff_year:
+                continue
+            out.append(f)
+    return out
+
+
+def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE_DAYS) -> list[dict[str, Any]]:
+    """Scan recent supernova catalogs and build lightweight radar records."""
+    global _RADAR_CACHE, _RADAR_CACHE_KEY, _RADAR_CACHE_REV, _LAST_SCAN_TIME
+
+    now = time.time()
+    sne_dirs = _get_sne_dirs(now_ts=now, max_age_days=max_age_days)
+    rev_token = _publish_revision_token()
+    base_key = (tuple(str(d) for d in sne_dirs), max_age_days)
+
+    # Fast unlocked read path: return cached results within TTL, or within the
+    # 60s refresh cooldown when publish_revision is churning during active ingest.
+    age = now - _LAST_SCAN_TIME
+    if _RADAR_CACHE and _RADAR_CACHE_KEY == base_key:
+        if age < _CACHE_MIN_REFRESH_SECONDS:
+            return _RADAR_CACHE[:limit]
+        if rev_token == _RADAR_CACHE_REV and age < _CACHE_TTL_SECONDS:
+            return _RADAR_CACHE[:limit]
+
+    with _SCAN_LOCK:
+        # Re-check inside single-flight lock so concurrent requests never stampede disk
+        now = time.time()
+        age = now - _LAST_SCAN_TIME
+        if _RADAR_CACHE and _RADAR_CACHE_KEY == base_key:
+            if age < _CACHE_MIN_REFRESH_SECONDS:
+                return _RADAR_CACHE[:limit]
+            if rev_token == _RADAR_CACHE_REV and age < _CACHE_TTL_SECONDS:
+                return _RADAR_CACHE[:limit]
+
+        all_records: list[dict[str, Any]] = []
+        recent_records: list[dict[str, Any]] = []
+        now_mjd = 40587.0 + now / 86400.0
+        candidate_files = _collect_candidate_files(sne_dirs, now, max_age_days)
+
+        for f in candidate_files:
             try:
                 data = json.loads(f.read_text(encoding="utf-8", errors="replace"))
                 name = next(iter(data.keys()))
@@ -260,18 +363,19 @@ def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE
             except Exception:
                 continue
 
-    records = recent_records if recent_records else all_records
+        records = recent_records if recent_records else all_records
 
-    # Sort so active recent discoveries are at the top
-    def _sort_key(t):
-        life_tier = 0 if t["lifecycle"] == "active" else (1 if t["lifecycle"] == "fading" else 2)
-        return (life_tier, t["days_since_obs"], t["latest_mag"])
+        # Sort so active recent discoveries are at the top
+        def _sort_key(t):
+            life_tier = 0 if t["lifecycle"] == "active" else (1 if t["lifecycle"] == "fading" else 2)
+            return (life_tier, t["days_since_obs"], t["latest_mag"])
 
-    records.sort(key=_sort_key)
-    _RADAR_CACHE = records
-    _RADAR_CACHE_KEY = cache_key
-    _LAST_SCAN_TIME = now
-    return _RADAR_CACHE[:limit]
+        records.sort(key=_sort_key)
+        _RADAR_CACHE = records
+        _RADAR_CACHE_KEY = base_key
+        _RADAR_CACHE_REV = rev_token
+        _LAST_SCAN_TIME = time.time()
+        return _RADAR_CACHE[:limit]
 
 
 def _solar_ra_dec_deg(jd: float) -> tuple[float, float]:

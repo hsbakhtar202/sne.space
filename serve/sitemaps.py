@@ -11,6 +11,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -33,6 +34,8 @@ except Exception:
 _CACHE: Dict[str, bytes] = {}
 _CACHE_LOCK = threading.Lock()
 _CACHE_KEY: Optional[tuple] = None
+_CACHE_BUILT_AT: float = 0.0
+_CACHE_MIN_REFRESH_SECONDS: float = 900.0
 
 
 def _publish_rev_token() -> str:
@@ -290,20 +293,25 @@ def build_sitemaps() -> Dict[str, bytes]:
 
 def invalidate_sitemap_cache() -> None:
     """Clear cached sitemap XML bytes."""
-    global _CACHE, _CACHE_KEY
+    global _CACHE, _CACHE_KEY, _CACHE_BUILT_AT
     with _CACHE_LOCK:
         _CACHE = {}
         _CACHE_KEY = None
+        _CACHE_BUILT_AT = 0.0
 
 
 def get_sitemap(filename: str) -> Optional[bytes]:
-    """Retrieve sitemap bytes from memory cache, refreshing daily or on publish revision changes."""
-    global _CACHE, _CACHE_KEY
+    """Retrieve sitemap bytes from memory cache, refreshing daily or on publish revision changes
+    (rate-limited by _CACHE_MIN_REFRESH_SECONDS so active ingest loops never thrash CPU)."""
+    global _CACHE, _CACHE_KEY, _CACHE_BUILT_AT
     today = datetime.date.today()
     cache_key = (today, _publish_rev_token())
     clean_name = filename.lstrip("/")
+    now = time.time()
     with _CACHE_LOCK:
-        if not _CACHE or _CACHE_KEY != cache_key:
+        day_changed = _CACHE_KEY is None or _CACHE_KEY[0] != today
+        rev_changed = _CACHE_KEY != cache_key and (now - _CACHE_BUILT_AT) >= _CACHE_MIN_REFRESH_SECONDS
+        if not _CACHE or day_changed or rev_changed:
             built = build_sitemaps()
             # Never poison the cache with an empty 0-URL sitemap while DB is still initializing
             has_urls = any(
@@ -312,4 +320,5 @@ def get_sitemap(filename: str) -> Optional[bytes]:
             if has_urls or not _CACHE:
                 _CACHE = built
                 _CACHE_KEY = cache_key if has_urls else None
+                _CACHE_BUILT_AT = now if has_urls else 0.0
         return _CACHE.get(clean_name)

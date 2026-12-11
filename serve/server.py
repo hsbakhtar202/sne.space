@@ -652,10 +652,16 @@ def _resolve_output_file(rel: str) -> Path | None:
     return None
 
 
+_LAST_STATS_SNAPSHOT_SIG: tuple | None = None
+_LAST_STATS_SNAPSHOT_LOCK = threading.Lock()
+
+
 def _write_authoritative_catalog_stats() -> Path:
     """Persist the authoritative catalog snapshot (total, census, revision) to the
     runtime dir so the PHP homepage and /statistics/ render the SAME live numbers
-    /api/transients serves. Returns the path written."""
+    /api/transients serves. Only rewrites the file when values actually change so
+    the homepage cache does not bust on every request."""
+    global _LAST_STATS_SNAPSHOT_SIG
     total = 0
     revision = 0
     census: dict = {}
@@ -669,21 +675,31 @@ def _write_authoritative_catalog_stats() -> Path:
             revision = int(authoritative_publish_revision_high_water(catalog_db=store.db_path) or 0)
     except Exception:
         pass
-    payload = {
-        "total": total,
-        "events_with_photometry": int(census.get("events_with_photometry") or 0),
-        "events_with_spectra": int(census.get("events_with_spectra") or 0),
-        "photometry_points": int(census.get("photometry_points") or 0),
-        "spectra_count": int(census.get("spectra_count") or 0),
-        "latest_discovery_date": str(census.get("latest_discovery_date") or ""),
-        "publish_revision": revision,
-        "updated_at": round(time.time(), 3),
-        "source": "catalog_store",
-        "semantics": "event rows in published CatalogStore at publish_revision",
-    }
+    ev_phot = int(census.get("events_with_photometry") or 0)
+    ev_spec = int(census.get("events_with_spectra") or 0)
+    phot_pts = int(census.get("photometry_points") or 0)
+    spec_cnt = int(census.get("spectra_count") or 0)
+    latest_dd = str(census.get("latest_discovery_date") or "")
     try:
         p = _runtime_dir() / "catalog-stats.json"
-        p.write_text(json.dumps(payload), encoding="utf-8")
+        sig = (str(p), total, ev_phot, ev_spec, phot_pts, spec_cnt, latest_dd, revision)
+        with _LAST_STATS_SNAPSHOT_LOCK:
+            if _LAST_STATS_SNAPSHOT_SIG == sig and p.is_file():
+                return p
+            payload = {
+                "total": total,
+                "events_with_photometry": ev_phot,
+                "events_with_spectra": ev_spec,
+                "photometry_points": phot_pts,
+                "spectra_count": spec_cnt,
+                "latest_discovery_date": latest_dd,
+                "publish_revision": revision,
+                "updated_at": round(time.time(), 3),
+                "source": "catalog_store",
+                "semantics": "event rows in published CatalogStore at publish_revision",
+            }
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            _LAST_STATS_SNAPSHOT_SIG = sig
         return p
     except Exception:
         return WWW / "assets" / "catalog-stats.json"  # may not exist; PHP guards
