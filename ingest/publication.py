@@ -200,10 +200,39 @@ def publish_event_paths(paths: Iterable[Path], *, catalog_db: Optional[Path] = N
         except Exception:
             continue
 
-    # 1) Durable pending BEFORE any derived-index mutation
-    for name, p in pairs:
-        mark_ingested(name, p)
-        mark_publishing(name)
+    # 1) Durable pending BEFORE any derived-index mutation (batched to avoid
+    #    O(N) fsync storms when publishing thousands of catch-up events).
+    if pairs:
+        state = load_state()
+        events_map = state.setdefault("events", {})
+        now = time.time()
+        for name, p in pairs:
+            prev = events_map.get(name) or {}
+            gen = int(prev.get("generation") or 0) + 1
+            entry = dict(prev)
+            entry.update({
+                "name": name,
+                "generation": gen,
+                "ingest_status": "committed",
+                "publish_status": "pending",
+                "ingested_at": now,
+                "published_at": None,
+                "error": None,
+                "fingerprint": _file_fingerprint(p) if p.is_file() else None,
+                "updated_at": now,
+            })
+            events_map[name] = entry
+        save_state(state)
+        _maybe_crash("committed")
+        _maybe_crash("pending")
+
+        now2 = time.time()
+        for name, _p in pairs:
+            events_map[name]["publish_status"] = "publishing"
+            events_map[name]["error"] = None
+            events_map[name]["updated_at"] = now2
+        save_state(state)
+        _maybe_crash("publishing")
 
     names = [n for n, _ in pairs]
     try:
@@ -250,14 +279,42 @@ def publish_event_paths(paths: Iterable[Path], *, catalog_db: Optional[Path] = N
             "published_names": names,
             "state": "published",
         }
-        for name in names:
-            mark_published(name, details={"upserted": upserted})
+        if names:
+            state = load_state()
+            events_map = state.setdefault("events", {})
+            now3 = time.time()
+            for name in names:
+                entry = dict(events_map.get(name) or {"name": name, "generation": 0})
+                entry.update({
+                    "name": name,
+                    "publish_status": "published",
+                    "published_at": now3,
+                    "error": None,
+                    "publish_details": {"upserted": upserted},
+                    "updated_at": now3,
+                })
+                events_map[name] = entry
+            save_state(state)
+            _maybe_crash("published")
         return result
     except SystemExit:
         raise
     except Exception as exc:
-        for name in names:
-            mark_publish_failed(name, str(exc))
+        if names:
+            state = load_state()
+            events_map = state.setdefault("events", {})
+            now_err = time.time()
+            err_s = str(exc)[:500]
+            for name in names:
+                entry = dict(events_map.get(name) or {"name": name, "generation": 0})
+                entry.update({
+                    "name": name,
+                    "publish_status": "failed",
+                    "error": err_s,
+                    "updated_at": now_err,
+                })
+                events_map[name] = entry
+            save_state(state)
         return {"state": "failed", "error": str(exc), "names": names}
 
 

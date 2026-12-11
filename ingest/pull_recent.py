@@ -314,23 +314,54 @@ def _parse_rochester_sndate(html_text: str, cutoff_iso: str, max_rows: int = 250
     return rows
 
 
-def fetch_rochester_fallback(days: int = 40, max_rows: int = 250) -> list[dict[str, str]]:
+def _gap_days_since_last_recent(default_days: int = 7) -> int:
+    """Days elapsed since the newest event currently in recent-events.json.
+
+    When the site has been stale (e.g. 33 days behind), expanding the catch-up
+    window automatically backfills every missing transient since the last
+    published date instead of leaving a multi-week hole.
+    """
+    try:
+        path = _recent_events_path()
+        if not path.is_file():
+            return default_days
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list) or not raw:
+            return default_days
+        newest_str = ""
+        for card in raw:
+            if isinstance(card, dict):
+                d = str(card.get("date") or "").strip().replace("/", "-")[:10]
+                if len(d) == 10 and d > newest_str:
+                    newest_str = d
+        if not newest_str:
+            return default_days
+        newest_dt = datetime.strptime(newest_str, "%Y-%m-%d").date()
+        gap = (datetime.now(timezone.utc).date() - newest_dt).days
+        return max(default_days, min(120, gap + 2))
+    except Exception:
+        return default_days
+
+
+def fetch_rochester_fallback(days: int = 40, max_rows: int = 5000) -> list[dict[str, str]]:
     """Fallback public TNS mirror (Rochester Astronomy) when wis-tns.org blocks the host IP.
 
-    Streams only the leading 512 KB of ``sndate.html`` (newest-first) and
-    ``snactive.html`` (classified SNe with redshifts/discoverers), returning
+    Streams ``sndate.html`` (newest-first) until ``cutoff`` is passed (capped at
+    6 MB) and reads ``snactive.html`` (~2.8 MB, classified SNe with redshifts
+    and discoverers), returning every transient in the catch-up window as
     TNS-compatible row dicts.
     """
     from ingest.tns_spectra import TNS_USER_AGENT
 
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+    cutoff_slash = cutoff.replace("-", "/")
     headers = {"User-Agent": TNS_USER_AGENT, "Accept": "text/html,*/*"}
 
     active_by_name: dict[str, dict[str, str]] = {}
     try:
         req_a = urllib.request.Request("https://www.rochesterastronomy.org/snimages/snactive.html", headers=headers)
-        with urllib.request.urlopen(req_a, timeout=25) as r:
-            active_html = r.read(768 * 1024).decode("utf-8", errors="replace")
+        with urllib.request.urlopen(req_a, timeout=30) as r:
+            active_html = r.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
         active_by_name = _parse_rochester_snactive(active_html, cutoff)
     except Exception as exc:
         _LAST_PULL_DIAG["fallback_error"] = f"snactive: {exc}"
@@ -339,8 +370,21 @@ def fetch_rochester_fallback(days: int = 40, max_rows: int = 250) -> list[dict[s
     date_rows: list[dict[str, str]] = []
     try:
         req_d = urllib.request.Request("https://www.rochesterastronomy.org/snimages/sndate.html", headers=headers)
-        with urllib.request.urlopen(req_d, timeout=25) as r:
-            date_html = r.read(768 * 1024).decode("utf-8", errors="replace")
+        chunks: list[bytes] = []
+        total_bytes = 0
+        max_bytes = 6 * 1024 * 1024
+        with urllib.request.urlopen(req_d, timeout=30) as r:
+            while total_bytes < max_bytes:
+                blk = r.read(512 * 1024)
+                if not blk:
+                    break
+                chunks.append(blk)
+                total_bytes += len(blk)
+                # Stop streaming once we have passed the cutoff date (newest-first)
+                tail_dates = re.findall(rb"<td>(20\d{2}/\d{2}/\d{2})\.\d+</td>", blk)
+                if tail_dates and tail_dates[-1].decode("ascii", errors="ignore") < cutoff_slash:
+                    break
+        date_html = b"".join(chunks).decode("utf-8", errors="replace")
         date_rows = _parse_rochester_sndate(date_html, cutoff, max_rows=max_rows)
     except Exception as exc:
         prev = _LAST_PULL_DIAG.get("fallback_error")
@@ -371,21 +415,22 @@ def fetch_rochester_fallback(days: int = 40, max_rows: int = 250) -> list[dict[s
         else:
             merged[bare] = row
 
-    # Keep BOTH the newest discoveries AND the newest classified supernovae so
-    # classified SNe from the past 2-4 weeks are not crowded out by unclassified ATs.
     all_rows = list(merged.values())
     all_rows.sort(key=lambda r: r.get("Discovery Date (UT)", ""), reverse=True)
-    half = max(1, max_rows // 2)
-    classified_rows = [r for r in all_rows if r.get("Obj. Type")]
-    unclassified_rows = [r for r in all_rows if not r.get("Obj. Type")]
-    out = unclassified_rows[:half] + classified_rows[: max_rows - min(half, len(unclassified_rows))]
-    out.sort(key=lambda r: r.get("Discovery Date (UT)", ""), reverse=True)
+    if len(all_rows) > max_rows:
+        half = max(1, max_rows // 2)
+        classified_rows = [r for r in all_rows if r.get("Obj. Type")]
+        unclassified_rows = [r for r in all_rows if not r.get("Obj. Type")]
+        out = unclassified_rows[:half] + classified_rows[: max_rows - min(half, len(unclassified_rows))]
+        out.sort(key=lambda r: r.get("Discovery Date (UT)", ""), reverse=True)
+    else:
+        out = all_rows
     if out:
         _LAST_PULL_DIAG["fallback_error"] = None
     print(
         f"[Rochester Fallback] {len(out)} transients "
         f"(classified={sum(1 for r in out if r.get('Obj. Type'))}, "
-        f"active={len(active_by_name)}, recent={len(date_rows)})",
+        f"active={len(active_by_name)}, recent={len(date_rows)}, window={days}d)",
         flush=True,
     )
     return out
@@ -554,8 +599,10 @@ def _publish(written: list[dict]) -> None:
         catalog_rows.append(entry)
     # Explicit rather than derived from RECENT_PATH.parent so the intent is clear
     # and a future move of one file cannot silently desynchronise the pair.
+    # Keep the homepage recent-catalog overlay compact (top 500 newest) while
+    # upserting ALL rows (e.g. multi-week catch-up) into CatalogStore.
     catalog_path = _runtime_write_path("recent-catalog.min.json")
-    _atomic_write_text(catalog_path, json.dumps(catalog_rows, separators=(",", ":")))
+    _atomic_write_text(catalog_path, json.dumps(catalog_rows[:500], separators=(",", ":")))
     # Immediate CatalogStore upsert so /api/transients matches homepage SSR.
     # Enrichment later re-publishes with real photometry counts.
     try:
@@ -629,10 +676,15 @@ def _pull_recent_body(days: int = 40) -> int:
     # Fast-path first page: fetch page 0 of classified + page 0 of recent discoveries
     # and publish immediately so the homepage and CatalogStore update within seconds
     # of boot, even if later pages encounter TNS rate-limit sleeps.
+    # Automatically expand the window when the site is behind (e.g. after an
+    # outage) so every missing transient since the last published date is caught up.
+    gap_days = _gap_days_since_last_recent(default_days=7)
+    catchup_days = max(days, gap_days)
+    disc_days = max(7, gap_days)
     max_pages = max(1, int(os.environ.get("SNE_TNS_MAX_PAGES", "10")))
-    fast_classified = fetch_classified(days=days, max_pages=1)
+    fast_classified = fetch_classified(days=catchup_days, max_pages=1)
     try:
-        fast_discoveries = fetch_recent_discoveries(days=7, max_pages=1)
+        fast_discoveries = fetch_recent_discoveries(days=disc_days, max_pages=1)
     except Exception as exc:
         print(f"[TNS Discovery] fast lane skipped: {exc}", flush=True)
         fast_discoveries = []
@@ -679,12 +731,14 @@ def _pull_recent_body(days: int = 40) -> int:
     # back to the public Rochester Astronomy TNS mirror.
     if fast_items:
         _LAST_PULL_DIAG["source"] = "tns"
-        items = fetch_classified(days=days, max_pages=max_pages) if max_pages > 1 else fast_classified
+        cls_pages = max(max_pages, min(40, catchup_days)) if max_pages > 1 else 1
+        disc_pages = max(min(5, max_pages), min(30, disc_days * 2)) if max_pages > 1 else 1
+        items = fetch_classified(days=catchup_days, max_pages=cls_pages) if max_pages > 1 else fast_classified
 
         # Second lane: recent discoveries regardless of classification, so objects
         # found in the last few days are not invisible while waiting for a report.
         try:
-            discoveries = fetch_recent_discoveries(days=7, max_pages=min(5, max_pages)) if max_pages > 1 else fast_discoveries
+            discoveries = fetch_recent_discoveries(days=disc_days, max_pages=disc_pages) if max_pages > 1 else fast_discoveries
         except Exception as exc:
             print(f"[TNS Discovery] lane skipped: {exc}", flush=True)
             discoveries = fast_discoveries
@@ -695,7 +749,7 @@ def _pull_recent_body(days: int = 40) -> int:
                 items.append(d)
                 known.add(key)
         _LAST_PULL_DIAG["rows_tns"] = len(items)
-        print(f"[TNS Recent] {len(items)} rows total ({len(discoveries)} discovery lane)", flush=True)
+        print(f"[TNS Recent] {len(items)} rows total ({len(discoveries)} discovery lane, window={catchup_days}d)", flush=True)
     else:
         items = []
         fixture_base = (os.environ.get("SNE_TNS_SEARCH_BASE") or "").strip()
@@ -703,10 +757,10 @@ def _pull_recent_body(days: int = 40) -> int:
         if not fixture_base and not disable_fb:
             print(
                 f"[TNS Recent] TNS returned 0 rows (err={_LAST_PULL_DIAG.get('tns_error')}); "
-                "trying Rochester Astronomy TNS mirror fallback...",
+                f"trying Rochester Astronomy TNS mirror fallback (window={catchup_days}d)...",
                 flush=True,
             )
-            items = fetch_rochester_fallback(days=days, max_rows=250)
+            items = fetch_rochester_fallback(days=catchup_days, max_rows=5000)
             _LAST_PULL_DIAG["rows_fallback"] = len(items)
             if items:
                 _LAST_PULL_DIAG["source"] = "rochester_fallback"
@@ -851,6 +905,8 @@ def _pull_recent_body(days: int = 40) -> int:
     except Exception:
         _dq = None
     _no_net_phot = {"status": "unavailable", "rows": [], "n_detections": 0, "n_limits": 0}
+    max_defer_enq = max(10, int(os.environ.get("SNE_PULL_RECENT_MAX_DEFER_ENQUEUE", "200")))
+    enqueued_defer = 0
     for cname_raw, row, item in deferred_todo:
         year = int(row["discoverydate"][:4]) if row["discoverydate"][:4].isdigit() else 2026
         dest = get_target_repo_folder(year)
@@ -872,9 +928,10 @@ def _pull_recent_body(days: int = 40) -> int:
                 published_paths.append(out_path)
             except Exception:
                 pass
-        if _dq is not None:
+        if _dq is not None and enqueued_defer < max_defer_enq:
             try:
                 _dq.enqueue(cname_raw, fetch_lightcurve=True, fetch_spectra=True, priority=False)
+                enqueued_defer += 1
             except Exception:
                 pass
 
