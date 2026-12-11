@@ -374,8 +374,7 @@ def cone_search(
     max_results: int = 500
 ) -> list[dict[str, Any]]:
     """Execute rapid 3D spherical dot-product cone search."""
-    if not _INDEX_INITIALIZED:
-        init_cone_index()
+    init_cone_index()
 
     r0_rad = math.radians(ra_deg)
     d0_rad = math.radians(dec_deg)
@@ -468,7 +467,7 @@ def find_closest_events(
     Returns sky/time/cosmic lists plus ``_status`` / ``_index_size`` / ``_error`` so
     the UI can distinguish "search unavailable" from "no neighbors exist".
     """
-    n = init_cone_index() if not _INDEX_INITIALIZED else len(_SPATIAL_INDEX)
+    n = init_cone_index()
     if n == 0 or _INDEX_STATUS in ("missing_catalog", "empty", "error"):
         return {
             "sky": [],

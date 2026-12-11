@@ -460,8 +460,10 @@ def publish_catalog_items(
     if db_path.is_file():
         from serve.catalog_store import CatalogStore
 
+        # Do NOT call store.load_existing() here: load_existing() runs a full
+        # 113k-row LIKE '%1987a%' integrity scan across the 160 MB SQLite file.
+        # upsert_catalog_items() opens its own locked connection directly.
         store = CatalogStore(db_path)
-        store.load_existing()
         result["upserted"] = store.upsert_catalog_items(clean)
     else:
         result["upserted"] = 0

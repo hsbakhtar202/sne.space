@@ -1350,28 +1350,40 @@ class CatalogStore:
                         )
                     except sqlite3.Error:
                         pass
-                    # Refresh stored fingerprints for overlay files already tracked
-                    # in meta.sources so an incremental upsert does not immediately
-                    # trigger a redundant 110k full rebuild on the next request.
+                    # Refresh stored fingerprints for overlay files (including newly
+                    # created published-updates.min.json / recent-catalog.min.json)
+                    # so an incremental upsert never triggers a redundant 110k rebuild.
                     try:
                         src_row = conn.execute(
                             "SELECT value FROM meta WHERE key = 'sources'"
                         ).fetchone()
                         if src_row and src_row[0]:
                             parsed = json.loads(src_row[0])
-                            updated_sources = []
+                            by_path: dict[str, list] = {}
                             for entry in parsed:
                                 sp = Path(str(entry[0]))
                                 low = sp.name.lower()
                                 if ("recent-catalog" in low or "published-updates" in low) and sp.is_file():
                                     try:
                                         st = sp.stat()
-                                        updated_sources.append([str(sp), st.st_mtime_ns, st.st_size])
+                                        by_path[str(sp)] = [str(sp), st.st_mtime_ns, st.st_size]
                                         continue
                                     except OSError:
                                         pass
-                                updated_sources.append(entry)
-                            updated_sources.sort(key=lambda t: str(t[0]))
+                                by_path[str(sp)] = list(entry)
+                            # Ensure runtime overlays created after the initial build
+                            # are also recorded in meta.sources with their current stat.
+                            rt_env = (os.environ.get("SNE_RUNTIME_DIR") or "").strip()
+                            rt_dir = Path(rt_env).expanduser() if rt_env else self.db_path.parent
+                            for ov_name in ("recent-catalog.min.json", "published-updates.min.json"):
+                                ov_path = rt_dir / ov_name
+                                if ov_path.is_file():
+                                    try:
+                                        st = ov_path.stat()
+                                        by_path[str(ov_path)] = [str(ov_path), st.st_mtime_ns, st.st_size]
+                                    except OSError:
+                                        pass
+                            updated_sources = sorted(by_path.values(), key=lambda t: str(t[0]))
                             conn.execute(
                                 "INSERT OR REPLACE INTO meta VALUES ('sources', ?)",
                                 (json.dumps(updated_sources),),
