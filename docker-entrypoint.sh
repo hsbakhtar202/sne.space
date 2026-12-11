@@ -141,6 +141,34 @@ for name in recent-events.json recent-catalog.min.json; do
 done
 echo "[entrypoint] runtime JSON directory: $RUNTIME_DIR (${runtime_count}/2 already present)"
 
+# Restore enriched event JSONs mirrored on the persistent runtime volume.
+# When only /data/sne-runtime is mounted across container redeploys, SNE_DATA_DIR
+# resets to the baked image snapshot. Restoring newer/larger mirrored files from
+# $RUNTIME_DIR/events/<epoch>/*.json preserves all enriched photometry, spectra,
+# IRSA dust, and host metadata across redeploys automatically.
+if [ -d "$RUNTIME_DIR/events" ]; then
+    restored=0
+    for d in "$RUNTIME_DIR/events"/sne-*/; do
+        [ -d "$d" ] || continue
+        base=$(basename "$d")
+        mkdir -p "$DATA_DIR/$base"
+        for f in "$d"*.json; do
+            [ -f "$f" ] || continue
+            dest="$DATA_DIR/$base/$(basename "$f")"
+            if [ ! -f "$dest" ] || [ "$f" -nt "$dest" ]; then
+                cp -a "$f" "$dest" 2>/dev/null && restored=$((restored + 1)) || true
+            else
+                f_sz=$(wc -c < "$f" | tr -d ' ')
+                d_sz=$(wc -c < "$dest" | tr -d ' ')
+                if [ "$f_sz" -gt "$d_sz" ]; then
+                    cp -a "$f" "$dest" 2>/dev/null && restored=$((restored + 1)) || true
+                fi
+            fi
+        done
+    done
+    echo "[entrypoint] restored ${restored} persisted enriched event JSON files from ${RUNTIME_DIR}/events"
+fi
+
 # TNS public-objects ZIP: EnrichQueue needs this file to materialise missing
 # event JSON from the real TNS dump. Prefer a volume copy (ops can refresh it
 # without rebuild); seed once from the image when the volume has none.

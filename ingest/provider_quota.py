@@ -29,15 +29,21 @@ from typing import Iterator, Optional
 _lock = threading.RLock()
 _priority_thread_lock = threading.RLock()
 _tls = threading.local()
-_next_ok: dict[str, float] = {"tns": 0.0, "alerce": 0.0}
-_min_interval: dict[str, float] = {"tns": 0.6, "alerce": 0.35}
+_next_ok: dict[str, float] = {"tns": 0.0, "alerce": 0.0, "fink": 0.0, "host": 0.0}
+_min_interval: dict[str, float] = {"tns": 0.6, "alerce": 0.35, "fink": 0.3, "host": 0.35}
 _counters: dict[str, int] = {
     "tns_requests": 0,
     "alerce_requests": 0,
+    "fink_requests": 0,
+    "host_requests": 0,
     "tns_429": 0,
     "alerce_429": 0,
+    "fink_429": 0,
+    "host_429": 0,
     "tns_backoff_s_total": 0,
     "alerce_backoff_s_total": 0,
+    "fink_backoff_s_total": 0,
+    "host_backoff_s_total": 0,
     "backfill_yields": 0,
 }
 _backfill_active_threads: int = 0

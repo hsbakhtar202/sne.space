@@ -2020,7 +2020,7 @@ def _cached_event_page(
 # ---------------------------------------------------------------------------
 
 _ENRICH_QUEUE_MAX = int(os.environ.get("SNE_ENRICH_QUEUE_MAX", "256"))
-_ENRICH_WORKERS = int(os.environ.get("SNE_ENRICH_WORKERS", "2"))
+_ENRICH_WORKERS = int(os.environ.get("SNE_ENRICH_WORKERS", "3"))
 _ENRICH_JOB_TIMEOUT = float(os.environ.get("SNE_ENRICH_TIMEOUT", "45"))
 _ENRICH_MAX_ATTEMPTS = int(os.environ.get("SNE_ENRICH_ATTEMPTS", "3"))
 _ENRICH_BASE_BACKOFF = float(os.environ.get("SNE_ENRICH_BACKOFF", "30"))
@@ -5733,7 +5733,7 @@ def main():
     if _ENRICH_READY and _ENRICH_QUEUE is not None:
         # Durable queue workers take a worker count; in-memory dev fallback uses its own.
         try:
-            _ENRICH_QUEUE.start(workers=max(1, int(os.environ.get("SNE_ENRICH_WORKERS", "2"))))
+            _ENRICH_QUEUE.start(workers=max(1, int(os.environ.get("SNE_ENRICH_WORKERS", "3"))))
         except TypeError:
             _ENRICH_QUEUE.start()
         threading.Thread(target=_aged_out_loop, name="aged-out-recovery", daemon=True).start()

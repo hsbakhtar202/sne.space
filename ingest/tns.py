@@ -14,7 +14,18 @@ from ingest.alerce import (
     find_ztf_object_by_coords,
     get_alerce_lightcurve,
 )
+from ingest.astronomy import compute_cosmology, compute_peak_magnitudes, fetch_irsa_dust
 from ingest.coordinates import deg_to_ra_dec, parse_float_safe, parse_iso_datetime
+from ingest.fink import (
+    convert_fink_lsst_to_astrocats_photometry,
+    convert_fink_ztf_to_astrocats_photometry,
+    extract_fink_lsst_crossmatch,
+    extract_lsst_dia_object_id,
+    find_fink_lsst_object_by_coords,
+    get_fink_lsst_sources,
+    get_fink_ztf_lightcurve,
+)
+from ingest.host_resolver import resolve_host_for_coords
 from ingest.tns_spectra import convert_tns_to_astrocats_spectra, is_duplicate_spectrum, search_tns_spectra
 from ingest.tns_photometry import apply_tns_photometry_to_event, photometry_merge
 from ingest.wiserep import convert_wiserep_to_astrocats_spectra, search_wiserep_spectra
@@ -143,8 +154,14 @@ def build_event_dict(
     enrich_wiserep: bool = False,
     enrich_tns_spectra: bool = True,
     tns_photometry_result: Optional[Dict[str, Any]] = None,
+    enrich_fink: Optional[bool] = None,
+    enrich_host: Optional[bool] = None,
+    enrich_dust: Optional[bool] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Transform a TNS row into a full AstroCats JSON event dict."""
+    use_fink = enrich_alerce if enrich_fink is None else bool(enrich_fink)
+    use_host = enrich_alerce if enrich_host is None else bool(enrich_host)
+    use_dust = enrich_alerce if enrich_dust is None else bool(enrich_dust)
     prefix = row.get("name_prefix", "SN").strip() or "SN"
     name = row.get("name", "").strip()
     canonical_name = f"{prefix}{name}"
@@ -335,6 +352,85 @@ def build_event_dict(
     event["photometry"] = photometry
     event.setdefault("photometry_ingest", {})["alerce"] = alerce_cov
 
+    # Optional Enrichment: Fink Rubin/LSST + ZTF Broker Photometry & Crossmatches
+    if use_fink:
+        fink_sources_used: List[str] = []
+        fink_added = 0
+        try:
+            lsst_oid = extract_lsst_dia_object_id(alias_list)
+            if not lsst_oid and ra_val is not None and dec_val is not None and dec_val <= 25.0:
+                lsst_oid = find_fink_lsst_object_by_coords(ra_val, dec_val)
+                if lsst_oid:
+                    lsst_alias = f"LSST-AP-DO-{lsst_oid}"
+                    if lsst_alias not in alias_list:
+                        alias_list.append(lsst_alias)
+                        event["alias"].append({"value": lsst_alias, "source": tns_source_alias})
+            if lsst_oid:
+                lsst_rows = get_fink_lsst_sources(lsst_oid)
+                if lsst_rows:
+                    fink_lsst_alias = str(source_counter)
+                    sources.append({
+                        "name": "Fink / Rubin LSST",
+                        "url": f"https://lsst.fink-portal.org/{lsst_oid}",
+                        "secondary": True,
+                        "alias": fink_lsst_alias,
+                    })
+                    source_counter += 1
+                    lsst_photo = convert_fink_lsst_to_astrocats_photometry(lsst_rows, source_alias=fink_lsst_alias)
+                    before = len(photometry)
+                    photometry = photometry_merge(photometry, lsst_photo)
+                    fink_added += max(0, len(photometry) - before)
+                    if lsst_photo:
+                        fink_sources_used.append(f"lsst:{lsst_oid}")
+                    xm = extract_fink_lsst_crossmatch(lsst_rows)
+                    if xm.get("host") and not event.get("host"):
+                        event["host"] = [{"value": xm["host"], "derived": True, "source": fink_lsst_alias}]
+                    if xm.get("lumdist") and not event.get("lumdist"):
+                        event["lumdist"] = [{
+                            "value": str(xm["lumdist"]),
+                            "derived": True,
+                            "u_value": "Mpc",
+                            "source": fink_lsst_alias,
+                        }]
+
+            ztf_for_fink = None
+            for a in alias_list:
+                for token in str(a).replace(",", " ").split():
+                    if token.startswith("ZTF") and len(token) >= 12 and " " not in token:
+                        ztf_for_fink = token
+                        break
+                if ztf_for_fink:
+                    break
+            if ztf_for_fink:
+                fink_ztf_rows = get_fink_ztf_lightcurve(ztf_for_fink)
+                if fink_ztf_rows:
+                    fink_ztf_alias = str(source_counter)
+                    sources.append({
+                        "name": "Fink / ZTF",
+                        "url": f"https://fink-portal.org/{ztf_for_fink}",
+                        "secondary": True,
+                        "alias": fink_ztf_alias,
+                    })
+                    source_counter += 1
+                    fink_ztf_photo = convert_fink_ztf_to_astrocats_photometry(
+                        fink_ztf_rows, source_alias=fink_ztf_alias
+                    )
+                    before = len(photometry)
+                    photometry = photometry_merge(photometry, fink_ztf_photo)
+                    fink_added += max(0, len(photometry) - before)
+                    if fink_ztf_photo:
+                        fink_sources_used.append(f"ztf:{ztf_for_fink}")
+
+            event["photometry"] = photometry
+            event.setdefault("photometry_ingest", {})["fink"] = {
+                "status": "ok" if fink_sources_used else "empty",
+                "n_added": fink_added,
+                "objects": fink_sources_used,
+            }
+        except Exception as exc:
+            logger.debug("Fink enrich failed in build_event_dict for %s: %s", canonical_name, exc)
+            event.setdefault("photometry_ingest", {})["fink"] = {"status": "error", "error": str(exc)}
+
     # TNS object photometry (detections + upper limits). Always attempted so an
     # ALeRCE miss cannot erase real TNS observations for fresh ZTF alerts.
     apply_tns_photometry_to_event(
@@ -343,6 +439,88 @@ def build_event_dict(
         source_alias=tns_source_alias,
         fetch_result=tns_photometry_result,
     )
+
+    # Host Galaxy & Host Redshift (SIMBAD TAP + VizieR GLADE+)
+    if use_host and ra_val is not None and dec_val is not None and (not event.get("host") or not event.get("redshift")):
+        try:
+            host_rec = resolve_host_for_coords(ra_val, dec_val)
+            if host_rec and host_rec.get("host"):
+                host_src_alias = str(source_counter)
+                sources.append({
+                    "name": host_rec.get("source_name") or "SIMBAD / GLADE+",
+                    "url": host_rec.get("source_url") or "https://simbad.cfa.harvard.edu/simbad/",
+                    "secondary": True,
+                    "alias": host_src_alias,
+                })
+                source_counter += 1
+                if not event.get("host"):
+                    event["host"] = [{"value": host_rec["host"], "derived": True, "source": host_src_alias}]
+                if host_rec.get("hostra") and not event.get("hostra"):
+                    event["hostra"] = [{"value": host_rec["hostra"], "derived": True, "source": host_src_alias}]
+                if host_rec.get("hostdec") and not event.get("hostdec"):
+                    event["hostdec"] = [{"value": host_rec["hostdec"], "derived": True, "source": host_src_alias}]
+                if host_rec.get("hostoffsetang") and not event.get("hostoffsetang"):
+                    event["hostoffsetang"] = [{
+                        "value": host_rec["hostoffsetang"],
+                        "u_value": "arcsec",
+                        "derived": True,
+                        "source": host_src_alias,
+                    }]
+                if host_rec.get("redshift") and not event.get("redshift"):
+                    event["redshift"] = [{
+                        "value": str(host_rec["redshift"]),
+                        "kind": "host",
+                        "derived": True,
+                        "source": host_src_alias,
+                    }]
+        except Exception as exc:
+            logger.debug("Host resolution failed in build_event_dict for %s: %s", canonical_name, exc)
+
+    # Cosmology from redshift (Planck 2015)
+    dl_val = None
+    z_for_cosmo = None
+    if event.get("redshift"):
+        try:
+            z_for_cosmo = float(event["redshift"][0].get("value", 0))
+            if z_for_cosmo > 0:
+                cosmo = compute_cosmology(z_for_cosmo)
+                if cosmo:
+                    planck_alias = str(source_counter)
+                    sources.append({
+                        "name": "Planck 2015",
+                        "bibcode": "2016A&A...594A..13P",
+                        "reference": "Planck Collaboration (2016)",
+                        "secondary": True,
+                        "alias": planck_alias,
+                    })
+                    source_counter += 1
+                    dl_val = cosmo["lumdist"]
+                    event["lumdist"] = [{"value": str(cosmo["lumdist"]), "derived": True, "u_value": "Mpc", "source": planck_alias}]
+                    event["comovingdist"] = [{"value": str(cosmo["comovingdist"]), "derived": True, "u_value": "Mpc", "source": planck_alias}]
+                    event["velocity"] = [{"value": str(cosmo["velocity"]), "derived": True, "u_value": "km/s", "source": planck_alias}]
+        except (ValueError, TypeError):
+            pass
+
+    # NASA/IPAC IRSA Galactic Dust Extinction E(B-V) (Schlafly & Finkbeiner 2011)
+    if use_dust and ra_val is not None and dec_val is not None and not event.get("ebv"):
+        try:
+            ebv_val, ebv_err = fetch_irsa_dust(ra_val, dec_val)
+            if ebv_val:
+                sandf_alias = str(source_counter)
+                sources.append({
+                    "name": "Schlafly & Finkbeiner (2011)",
+                    "bibcode": "2011ApJ...737..103S",
+                    "reference": "Schlafly & Finkbeiner (2011)",
+                    "secondary": True,
+                    "alias": sandf_alias,
+                })
+                source_counter += 1
+                ebv_entry: Dict[str, Any] = {"value": ebv_val, "derived": True, "source": sandf_alias}
+                if ebv_err:
+                    ebv_entry["e_value"] = ebv_err
+                event["ebv"] = [ebv_entry]
+        except Exception:
+            pass
 
     # Magnitude summary fields derived only from persisted detections.
     dets = [

@@ -17,6 +17,16 @@ from ingest.alerce import (
 )
 from ingest.astronomy import compute_cosmology, compute_peak_magnitudes, fetch_irsa_dust
 from ingest.coordinates import ra_dec_to_deg
+from ingest.fink import (
+    convert_fink_lsst_to_astrocats_photometry,
+    convert_fink_ztf_to_astrocats_photometry,
+    extract_fink_lsst_crossmatch,
+    extract_lsst_dia_object_id,
+    find_fink_lsst_object_by_coords,
+    get_fink_lsst_sources,
+    get_fink_ztf_lightcurve,
+)
+from ingest.host_resolver import resolve_host_for_coords
 from ingest.tns import build_event_dict, stream_tns_rows
 from ingest.tns_spectra import convert_tns_to_astrocats_spectra, is_duplicate_spectrum, search_tns_spectra
 from ingest.wiserep import convert_wiserep_to_astrocats_spectra, search_wiserep_spectra
@@ -111,6 +121,33 @@ def atomic_write_json(file_path: Path, data: Any, skip_if_unchanged: bool = True
             except Exception:
                 pass
         raise
+
+
+def mirror_event_to_runtime(file_path: Path, event_data: Any) -> None:
+    """Persist a copy of an enriched event JSON onto ``SNE_RUNTIME_DIR/events/``.
+
+    In containers where only ``/data/sne-runtime`` is mounted as a durable
+    volume, per-event files under ``SNE_DATA_DIR`` reset to the baked image on
+    redeploy. Mirroring written event JSONs into ``$SNE_RUNTIME_DIR/events/<epoch>/``
+    lets ``docker-entrypoint.sh`` restore them before the server boots so
+    enriched photometry, spectra, dust, and host metadata survive redeploys.
+    """
+    try:
+        rt_env = (os.environ.get("SNE_RUNTIME_DIR") or "").strip()
+        if not rt_env:
+            return
+        rt_dir = Path(rt_env).expanduser()
+        if not rt_dir.is_dir():
+            return
+        epoch_dir = file_path.parent.name
+        if not epoch_dir.startswith("sne-"):
+            epoch_dir = "sne-2025-2029"
+        mirror_path = rt_dir / "events" / epoch_dir / file_path.name
+        if mirror_path.resolve() == file_path.resolve():
+            return
+        atomic_write_json(mirror_path, event_data)
+    except Exception:
+        pass
 
 
 def parse_event_discovery_date(event_obj: Dict[str, Any]) -> Optional[datetime.date]:
@@ -595,6 +632,96 @@ def enrich_event(
             else:
                 event.setdefault("photometry_ingest", {})["alerce"] = {"status": "empty"}
 
+            # Fetch Fink broker lightcurve (Rubin/LSST + ZTF complement)
+            try:
+                ra_entry = event.get("ra", [{}])[0].get("value")
+                dec_entry = event.get("dec", [{}])[0].get("value")
+                coords_deg = ra_dec_to_deg(ra_entry, dec_entry) if (ra_entry and dec_entry) else None
+                fink_added = 0
+                fink_sources_used: List[str] = []
+
+                lsst_oid = extract_lsst_dia_object_id(aliases)
+                if not lsst_oid and coords_deg is not None and coords_deg[1] <= 25.0:
+                    lsst_oid = find_fink_lsst_object_by_coords(
+                        coords_deg[0], coords_deg[1], max_cache_age=broker_cache_age
+                    )
+                    if lsst_oid:
+                        lsst_alias = f"LSST-AP-DO-{lsst_oid}"
+                        if not any(lsst_oid in str(a.get("value", "")) for a in event.get("alias", []) if isinstance(a, dict)):
+                            event.setdefault("alias", []).append({"value": lsst_alias, "source": "Fink LSST Cone Match"})
+
+                if lsst_oid:
+                    lsst_rows = get_fink_lsst_sources(lsst_oid, max_cache_age=broker_cache_age)
+                    if lsst_rows:
+                        fink_lsst_src = _get_or_add_source(
+                            event,
+                            name="Fink / Rubin LSST",
+                            url=f"https://lsst.fink-portal.org/{lsst_oid}",
+                            secondary=True,
+                        )
+                        lsst_photo = convert_fink_lsst_to_astrocats_photometry(lsst_rows, source_alias=fink_lsst_src)
+                        existing_keys = {
+                            photometry_dedupe_key(p)
+                            for p in event.get("photometry", [])
+                            if isinstance(p, dict)
+                        }
+                        for p in lsst_photo:
+                            pkey = photometry_dedupe_key(p)
+                            if pkey not in existing_keys:
+                                event.setdefault("photometry", []).append(p)
+                                existing_keys.add(pkey)
+                                fink_added += 1
+                        if lsst_photo:
+                            event["photometry"].sort(key=lambda x: float(x.get("time", 0)))
+                            fink_sources_used.append(f"lsst:{lsst_oid}")
+                        xm = extract_fink_lsst_crossmatch(lsst_rows)
+                        if xm.get("host") and not event.get("host"):
+                            event["host"] = [{"value": xm["host"], "derived": True, "source": fink_lsst_src}]
+                        if xm.get("lumdist") and not event.get("lumdist"):
+                            event["lumdist"] = [{
+                                "value": str(xm["lumdist"]),
+                                "derived": True,
+                                "u_value": "Mpc",
+                                "source": fink_lsst_src,
+                            }]
+
+                if ztf_oid:
+                    fink_ztf_rows = get_fink_ztf_lightcurve(ztf_oid, max_cache_age=broker_cache_age)
+                    if fink_ztf_rows:
+                        fink_ztf_src = _get_or_add_source(
+                            event,
+                            name="Fink / ZTF",
+                            url=f"https://fink-portal.org/{ztf_oid}",
+                            secondary=True,
+                        )
+                        fink_ztf_photo = convert_fink_ztf_to_astrocats_photometry(fink_ztf_rows, source_alias=fink_ztf_src)
+                        existing_keys = {
+                            photometry_dedupe_key(p)
+                            for p in event.get("photometry", [])
+                            if isinstance(p, dict)
+                        }
+                        for p in fink_ztf_photo:
+                            pkey = photometry_dedupe_key(p)
+                            if pkey not in existing_keys:
+                                event.setdefault("photometry", []).append(p)
+                                existing_keys.add(pkey)
+                                fink_added += 1
+                        if fink_ztf_photo:
+                            event["photometry"].sort(key=lambda x: float(x.get("time", 0)))
+                            fink_sources_used.append(f"ztf:{ztf_oid}")
+
+                event.setdefault("photometry_ingest", {})["fink"] = {
+                    "status": "ok" if fink_sources_used else "empty",
+                    "n_added": fink_added,
+                    "objects": fink_sources_used,
+                }
+            except Exception as exc:
+                logger.warning("Fink broker enrich failed for %s: %s", clean_name, exc)
+                event.setdefault("photometry_ingest", {})["fink"] = {
+                    "status": "error",
+                    "error": str(exc),
+                }
+
         # TNS photometry fallback / complement — ALeRCE absence is not evidence
         # that no observations exist (fresh ZTF alerts often miss ALeRCE).
         prior_tns = (event.get("photometry_ingest") or {}).get("tns") or {}
@@ -673,6 +800,48 @@ def enrich_event(
             except Exception as e:
                 logger.warning(f"WISeREP spectra query failed for {tns_id}: {e}")
 
+        # Resolve Host Galaxy & Host Redshift (SIMBAD TAP + VizieR GLADE+) before cosmology
+        # so newly discovered host redshifts immediately unlock luminosity distance & peak M_abs.
+        if "ra" in event and "dec" in event and event["ra"] and event["dec"]:
+            ra_str = str(event["ra"][0].get("value", "") or "").strip()
+            dec_str = str(event["dec"][0].get("value", "") or "").strip()
+            coords_for_astro = ra_dec_to_deg(ra_str, dec_str) if (ra_str and dec_str) else None
+        else:
+            coords_for_astro = None
+
+        if coords_for_astro and (not event.get("host") or not event.get("redshift")):
+            try:
+                host_rec = resolve_host_for_coords(coords_for_astro[0], coords_for_astro[1])
+                if host_rec and host_rec.get("host"):
+                    host_src = _get_or_add_source(
+                        event,
+                        name=host_rec.get("source_name") or "SIMBAD / GLADE+",
+                        url=host_rec.get("source_url"),
+                        secondary=True,
+                    )
+                    if not event.get("host"):
+                        event["host"] = [{"value": host_rec["host"], "derived": True, "source": host_src}]
+                    if host_rec.get("hostra") and not event.get("hostra"):
+                        event["hostra"] = [{"value": host_rec["hostra"], "derived": True, "source": host_src}]
+                    if host_rec.get("hostdec") and not event.get("hostdec"):
+                        event["hostdec"] = [{"value": host_rec["hostdec"], "derived": True, "source": host_src}]
+                    if host_rec.get("hostoffsetang") and not event.get("hostoffsetang"):
+                        event["hostoffsetang"] = [{
+                            "value": host_rec["hostoffsetang"],
+                            "u_value": "arcsec",
+                            "derived": True,
+                            "source": host_src,
+                        }]
+                    if host_rec.get("redshift") and not event.get("redshift"):
+                        event["redshift"] = [{
+                            "value": str(host_rec["redshift"]),
+                            "kind": "host",
+                            "derived": True,
+                            "source": host_src,
+                        }]
+            except Exception as exc:
+                logger.debug("Host resolution failed for %s: %s", clean_name, exc)
+
         # Calculate Cosmological Distances & Recession Velocity
         dl_val = None
         z_val = None
@@ -712,31 +881,28 @@ def enrich_event(
                 pass
 
         # Query NASA/IPAC IRSA for Galactic Line-of-Sight Dust Extinction E(B-V)
-        if "ra" in event and "dec" in event and event["ra"] and event["dec"]:
-            ra_str = event["ra"][0].get("value", "")
-            dec_str = event["dec"][0].get("value", "")
-            if ra_str and dec_str and ":" in ra_str:
-                try:
-                    ra_deg, dec_deg = ra_dec_to_deg(ra_str, dec_str)
-                    ebv_val, ebv_err = fetch_irsa_dust(ra_deg, dec_deg)
-                    if ebv_val:
-                        sandf_src = _get_or_add_source(
-                            event,
-                            name="Schlafly & Finkbeiner (2011)",
-                            bibcode="2011ApJ...737..103S",
-                            reference="Schlafly & Finkbeiner (2011)",
-                            secondary=True,
-                        )
-                        ebv_entry: Dict[str, Any] = {
-                            "value": ebv_val,
-                            "derived": True,
-                            "source": sandf_src,
-                        }
-                        if ebv_err:
-                            ebv_entry["e_value"] = ebv_err
-                        event["ebv"] = [ebv_entry]
-                except Exception:
-                    pass
+        if coords_for_astro:
+            try:
+                ra_deg, dec_deg = coords_for_astro
+                ebv_val, ebv_err = fetch_irsa_dust(ra_deg, dec_deg)
+                if ebv_val:
+                    sandf_src = _get_or_add_source(
+                        event,
+                        name="Schlafly & Finkbeiner (2011)",
+                        bibcode="2011ApJ...737..103S",
+                        reference="Schlafly & Finkbeiner (2011)",
+                        secondary=True,
+                    )
+                    ebv_entry: Dict[str, Any] = {
+                        "value": ebv_val,
+                        "derived": True,
+                        "source": sandf_src,
+                    }
+                    if ebv_err:
+                        ebv_entry["e_value"] = ebv_err
+                    event["ebv"] = [ebv_entry]
+            except Exception:
+                pass
 
         # Peak Apparent and Absolute Magnitudes — only when ≥2 detections
         # establish a light-curve peak. A single discovery point stays in
@@ -823,6 +989,7 @@ def enrich_event(
             except Exception:
                 pass
             atomic_write_json(file_path, event_data)
+            mirror_event_to_runtime(file_path, event_data)
             flat_json = SUPERNOVAE_OUTPUT / "json" / file_path.name
             if flat_json.parent.is_dir():
                 try:

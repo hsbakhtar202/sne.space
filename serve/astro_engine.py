@@ -441,8 +441,8 @@ def resolve_host_galaxy(
         # blocking a visitor on VizieR + Sesame. A background job will fill it in.
         return None
 
-    # 4. Query VizieR PGC Cone Search (VII/237/pgc) within 90 arcseconds
-    url = f"https://vizier.cds.unistra.fr/viz-bin/votable?-source=VII/237/pgc&-c={ra_deg:.5f}+{dec_deg:.5f}&-c.rs=90&-out=PGC,RAJ2000,DEJ2000"
+    # 4. Query VizieR PGC Cone Search (VII/237/pgc) within 90 arcseconds (Harvard CfA mirror)
+    url = f"https://vizier.cfa.harvard.edu/viz-bin/votable?-source=VII/237/pgc&-c={ra_deg:.5f}{dec_deg:+.5f}&-c.rs=90&-out=PGC,RAJ2000,DEJ2000"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "sne.space/host-engine"})
         with urllib.request.urlopen(req, timeout=2.0) as r:

@@ -89,6 +89,48 @@ def parse_tns_object_header(html: str) -> Dict[str, str]:
         m = re.search(r"(20\d{2}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})", html)
     if m:
         out["discoverydate"] = m.group(1).strip()
+
+    # Extract classification type, redshift, host name, and host redshift when present on TNS page
+    m_type = re.search(
+        r'class=["\'][^"\']*field-type[^"\']*["\'][^>]*>.*?<div[^>]*class=["\']value["\'][^>]*>(.*?)</div>',
+        html,
+        re.I | re.S,
+    )
+    if m_type:
+        tval = _cell_text(m_type.group(1))
+        if tval and tval not in ("---", "—", "-", "None", "null"):
+            out["type"] = tval
+
+    m_z = re.search(
+        r'class=["\'][^"\']*field-redshift[^"\']*["\'][^>]*>.*?<div[^>]*class=["\']value["\'][^>]*>(.*?)</div>',
+        html,
+        re.I | re.S,
+    )
+    if m_z:
+        zval = _parse_float(_cell_text(m_z.group(1)))
+        if zval is not None and 0.0 < zval < 10.0:
+            out["redshift"] = f"{zval:g}"
+
+    m_host = re.search(
+        r'class=["\'][^"\']*field-hostname[^"\']*["\'][^>]*>.*?<div[^>]*class=["\']value["\'][^>]*>(.*?)</div>',
+        html,
+        re.I | re.S,
+    )
+    if m_host:
+        hval = _cell_text(m_host.group(1))
+        if hval and hval not in ("---", "—", "-", "None", "null"):
+            out["hostname"] = hval
+
+    m_hz = re.search(
+        r'class=["\'][^"\']*field-host_redshift[^"\']*["\'][^>]*>.*?<div[^>]*class=["\']value["\'][^>]*>(.*?)</div>',
+        html,
+        re.I | re.S,
+    )
+    if m_hz:
+        hzval = _parse_float(_cell_text(m_hz.group(1)))
+        if hzval is not None and 0.0 < hzval < 10.0:
+            out["host_redshift"] = f"{hzval:g}"
+
     return out
 
 
@@ -230,14 +272,14 @@ def photometry_merge(
     def _phys(p: Dict[str, Any]) -> Tuple:
         kind = "non_detection" if (p.get("upperlimit") or p.get("kind") == "non_detection") else "detection"
         try:
-            t = round(float(p.get("time", 0)), 5)
+            t = round(float(p.get("time", 0)), 4)
         except Exception:
             t = 0.0
         try:
-            mag = f"{float(p.get('magnitude')):.4f}" if p.get("magnitude") is not None else ""
+            mag = f"{float(p.get('magnitude')):.2f}" if p.get("magnitude") is not None else ""
         except Exception:
             mag = str(p.get("magnitude") or "")
-        return (kind, t, str(p.get("band") or ""), mag)
+        return (kind, t, str(p.get("band") or "").strip().lower(), mag)
 
     for p in list(existing or []) + list(incoming or []):
         if not isinstance(p, dict):
@@ -549,6 +591,17 @@ def apply_tns_photometry_to_event(
         have = {a.get("value") for a in aliases if isinstance(a, dict)}
         if ztf not in have:
             aliases.append({"value": ztf, "source": source_alias})
+
+    header = cov.get("header") if isinstance(cov.get("header"), dict) else {}
+    if header:
+        if header.get("type") and not event.get("claimedtype"):
+            event["claimedtype"] = [{"value": header["type"], "source": source_alias}]
+        if header.get("redshift") and not event.get("redshift"):
+            event["redshift"] = [{"value": str(header["redshift"]), "source": source_alias}]
+        if header.get("hostname") and not event.get("host"):
+            event["host"] = [{"value": header["hostname"], "source": source_alias}]
+        if header.get("host_redshift") and not event.get("redshift"):
+            event["redshift"] = [{"value": str(header["host_redshift"]), "kind": "host", "source": source_alias}]
 
     # Enrich discoverymag with uncertainty/band from the matching detection when
     # the TNS listing scalar lacked e_mag.

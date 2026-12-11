@@ -20,7 +20,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ingest.coordinates import ra_dec_to_deg
-from ingest.manager import SUPERNOVAE_OUTPUT, atomic_write_json, get_target_repo_folder
+from ingest.manager import (
+    SUPERNOVAE_OUTPUT,
+    atomic_write_json,
+    get_target_repo_folder,
+    mirror_event_to_runtime,
+)
 from ingest.tns import build_event_dict
 from ingest import provider_quota
 
@@ -845,8 +850,11 @@ def _pull_recent_body(days: int = 40) -> int:
         pi = body.get("photometry_ingest") if isinstance(body.get("photometry_ingest"), dict) else {}
         tns_st = (pi.get("tns") or {}).get("status") if isinstance(pi.get("tns"), dict) else None
         al_st = (pi.get("alerce") or {}).get("status") if isinstance(pi.get("alerce"), dict) else None
-        attempted = (tns_st in ("ok", "empty")) or (al_st in ("ok", "empty"))
+        fk_st = (pi.get("fink") or {}).get("status") if isinstance(pi.get("fink"), dict) else None
+        attempted = (tns_st in ("ok", "empty")) and ((al_st in ("ok", "empty")) or (fk_st in ("ok", "empty")))
         if not attempted:
+            return True
+        if not body.get("ebv"):
             return True
         # Already queried upstream: do not re-fetch on every 15-min tick so the
         # inline budget advances through the rest of the recent window.
@@ -867,7 +875,7 @@ def _pull_recent_body(days: int = 40) -> int:
     pending.sort(key=lambda p: p[1]["discoverydate"], reverse=True)
     todo = [p for p in pending if _needs_enrich(p[0])]
     skipped = len(pending) - len(todo)
-    max_inline = max(1, int(os.environ.get("SNE_PULL_RECENT_MAX_ENRICH", "15")))
+    max_inline = max(1, int(os.environ.get("SNE_PULL_RECENT_MAX_ENRICH", "30")))
     inline_todo: list[tuple[str, dict, dict]] = []
     inline_names: set[str] = set()
     half = max(1, max_inline // 2)
@@ -943,12 +951,15 @@ def _pull_recent_body(days: int = 40) -> int:
         event = None
         cname = cname_raw
         try:
-            # Always rebuild with broker enrichment for todo items.
+            # Always rebuild with full multi-broker enrichment for todo items
+            # (ALeRCE ZTF, Fink Rubin/LSST + ZTF, TNS photometry, TNS + WISeREP
+            # spectra, IRSA dust, SIMBAD/GLADE+ host galaxy & redshift).
             skip_spec = (os.environ.get("SNE_SKIP_TNS_SPECTRA") or "").strip() in {"1", "true", "yes"}
+            skip_wiserep = (os.environ.get("SNE_SKIP_WISEREP") or "").strip() in {"1", "true", "yes"}
             cname, event = build_event_dict(
                 row,
                 enrich_alerce=True,
-                enrich_wiserep=False,
+                enrich_wiserep=not skip_wiserep,
                 enrich_tns_spectra=not skip_spec,
             )
             time.sleep(0.5)
@@ -956,6 +967,7 @@ def _pull_recent_body(days: int = 40) -> int:
             out_path = dest / f"{cname}.json"
             with event_file_lock(out_path):
                 atomic_write_json(out_path, event)
+                mirror_event_to_runtime(out_path, event)
             published_paths.append(out_path)
             # Durable: successful enrichment write must schedule publication.
             # mark_ingested registers pending so recover_pending() replays it even

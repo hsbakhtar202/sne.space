@@ -31,7 +31,7 @@ def clean_object_name_for_wiserep(name: str) -> str:
 
 def search_wiserep_spectra(
     object_name: str,
-    timeout: int = 15,
+    timeout: int = 6,
     use_cache: bool = True,
     max_cache_age: Optional[int] = None,
 ) -> List[Dict[str, str]]:
