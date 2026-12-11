@@ -46,9 +46,13 @@ _SCAN_LOCK = threading.Lock()
 _RADAR_CACHE: list[dict[str, Any]] = []
 _RADAR_CACHE_KEY: tuple[Any, ...] | None = None
 _RADAR_CACHE_REV: str = ""
+_RADAR_CACHE_GEN: int = 0
 _LAST_SCAN_TIME: float = 0.0
 _CACHE_TTL_SECONDS: float = 300.0
-_CACHE_MIN_REFRESH_SECONDS: float = 60.0
+_CACHE_MIN_REFRESH_SECONDS: float = 180.0
+_RADAR_REFRESH_THREAD: threading.Thread | None = None
+_OBS_CACHE_LOCK = threading.Lock()
+_OBS_CACHE: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
 _DEFAULT_MAX_AGE_DAYS: int = 180
 
 
@@ -136,7 +140,7 @@ def _load_recent_db_rows(now_ts: float, max_age_days: int) -> list[dict[str, Any
                 FROM events
                 WHERE sort_date >= ?
                 ORDER BY sort_date DESC
-                LIMIT 2500
+                LIMIT 1200
                 """,
                 (cutoff_str,),
             ).fetchall()
@@ -170,7 +174,8 @@ def _record_from_db_row(row: dict[str, Any], now_ts: float) -> dict[str, Any] | 
     dec_deg = dec_to_deg(dec_str) if dec_str and dec_str != "—" else None
 
     meta: dict[str, Any] = {}
-    if row.get("meta_raw"):
+    need_meta = (ra_deg is None or dec_deg is None or row.get("mag") is None)
+    if need_meta and row.get("meta_raw"):
         try:
             parsed = json.loads(row["meta_raw"])
             if isinstance(parsed, dict):
@@ -281,13 +286,16 @@ def _publish_revision_token() -> str:
 
 
 def invalidate_radar_cache() -> None:
-    """Clear the in-memory radar scan cache."""
-    global _RADAR_CACHE, _RADAR_CACHE_KEY, _RADAR_CACHE_REV, _LAST_SCAN_TIME
+    """Clear the in-memory radar scan and observability caches."""
+    global _RADAR_CACHE, _RADAR_CACHE_KEY, _RADAR_CACHE_REV, _RADAR_CACHE_GEN, _LAST_SCAN_TIME
     with _SCAN_LOCK:
         _RADAR_CACHE = []
         _RADAR_CACHE_KEY = None
         _RADAR_CACHE_REV = ""
+        _RADAR_CACHE_GEN += 1
         _LAST_SCAN_TIME = 0.0
+    with _OBS_CACHE_LOCK:
+        _OBS_CACHE.clear()
 
 
 def _extract_fallback_mag_point(ev: dict[str, Any], disc_mjd: float | None) -> list[dict[str, Any]]:
@@ -439,52 +447,42 @@ def _record_from_json_file(f: Path, now: float, now_mjd: float) -> dict[str, Any
         return None
 
 
-def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE_DAYS) -> list[dict[str, Any]]:
-    """Scan recent supernova catalogs (CatalogStore + local active-epoch JSONs)."""
-    global _RADAR_CACHE, _RADAR_CACHE_KEY, _RADAR_CACHE_REV, _LAST_SCAN_TIME
-
-    now = time.time()
-    sne_dirs = _get_sne_dirs(now_ts=now, max_age_days=max_age_days)
-    db_path = _find_catalog_db()
-    rev_token = _publish_revision_token()
-    base_key = (tuple(str(d) for d in sne_dirs), str(db_path or ""), max_age_days)
-
-    # Fast unlocked read path: return cached results within TTL, or within the
-    # 60s refresh cooldown when publish_revision is churning during active ingest.
-    age = now - _LAST_SCAN_TIME
-    if _RADAR_CACHE and _RADAR_CACHE_KEY == base_key:
-        if age < _CACHE_MIN_REFRESH_SECONDS:
-            return _RADAR_CACHE[:limit]
-        if rev_token == _RADAR_CACHE_REV and age < _CACHE_TTL_SECONDS:
-            return _RADAR_CACHE[:limit]
-
+def _perform_radar_scan(
+    sne_dirs: list[Path],
+    base_key: tuple[Any, ...],
+    rev_token: str,
+    max_age_days: int,
+) -> list[dict[str, Any]]:
+    """Run the actual SQLite + selective JSON scan under _SCAN_LOCK."""
+    global _RADAR_CACHE, _RADAR_CACHE_KEY, _RADAR_CACHE_REV, _RADAR_CACHE_GEN, _LAST_SCAN_TIME
     with _SCAN_LOCK:
-        # Re-check inside single-flight lock so concurrent requests never stampede disk
         now = time.time()
         age = now - _LAST_SCAN_TIME
         if _RADAR_CACHE and _RADAR_CACHE_KEY == base_key:
             if age < _CACHE_MIN_REFRESH_SECONDS:
-                return _RADAR_CACHE[:limit]
+                return _RADAR_CACHE
             if rev_token == _RADAR_CACHE_REV and age < _CACHE_TTL_SECONDS:
-                return _RADAR_CACHE[:limit]
+                return _RADAR_CACHE
 
         by_name: dict[str, dict[str, Any]] = {}
         now_mjd = 40587.0 + now / 86400.0
 
-        # 1. Primary: read all recent events directly from persistent SQLite catalog.db.
-        #    When the corresponding JSON file also exists on disk, enrich from the JSON
-        #    for full light-curve trend; otherwise synthesize directly from the DB row.
+        # 1. Primary: read recent events directly from persistent SQLite catalog.db.
+        #    Only probe per-event JSON files on disk for objects with >= 2 photometry
+        #    points (where a multi-point dm/dt trend can exist); 0/1-point discoveries
+        #    are synthesized directly from the SQLite row with zero extra disk I/O.
         db_rows = _load_recent_db_rows(now, max_age_days)
         if db_rows:
             for row in db_rows:
                 nm = row["name"]
-                safe = nm.replace("/", "_")
                 rec: dict[str, Any] | None = None
-                for d in sne_dirs:
-                    cand = d / f"{safe}.json"
-                    if cand.is_file():
-                        rec = _record_from_json_file(cand, now, now_mjd)
-                        break
+                if int(row.get("phot") or 0) >= 2:
+                    safe = nm.replace("/", "_")
+                    for d in sne_dirs:
+                        cand = d / f"{safe}.json"
+                        if cand.is_file():
+                            rec = _record_from_json_file(cand, now, now_mjd)
+                            break
                 if rec is None:
                     rec = _record_from_db_row(row, now)
                 if rec is not None:
@@ -507,7 +505,6 @@ def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE
         recent_records = [r for r in all_records if r["days_since_obs"] <= max_age_days]
         records = recent_records if recent_records else all_records
 
-        # Sort so active recent discoveries are at the top
         def _sort_key(t):
             life_tier = 0 if t["lifecycle"] == "active" else (1 if t["lifecycle"] == "fading" else 2)
             return (life_tier, t["days_since_obs"], t["latest_mag"])
@@ -516,8 +513,42 @@ def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE
         _RADAR_CACHE = records
         _RADAR_CACHE_KEY = base_key
         _RADAR_CACHE_REV = rev_token
+        _RADAR_CACHE_GEN += 1
         _LAST_SCAN_TIME = time.time()
+        with _OBS_CACHE_LOCK:
+            _OBS_CACHE.clear()
+        return _RADAR_CACHE
+
+
+def scan_catalog_targets(limit: int = 1500, max_age_days: int = _DEFAULT_MAX_AGE_DAYS) -> list[dict[str, Any]]:
+    """Scan recent supernova catalogs with stale-while-revalidate background refresh."""
+    global _RADAR_REFRESH_THREAD
+
+    now = time.time()
+    sne_dirs = _get_sne_dirs(now_ts=now, max_age_days=max_age_days)
+    db_path = _find_catalog_db()
+    rev_token = _publish_revision_token()
+    base_key = (tuple(str(d) for d in sne_dirs), str(db_path or ""), max_age_days)
+
+    age = now - _LAST_SCAN_TIME
+    if _RADAR_CACHE and _RADAR_CACHE_KEY == base_key:
+        if age < _CACHE_MIN_REFRESH_SECONDS:
+            return _RADAR_CACHE[:limit]
+        if rev_token == _RADAR_CACHE_REV and age < _CACHE_TTL_SECONDS:
+            return _RADAR_CACHE[:limit]
+        # Stale-while-revalidate: serve warm cache immediately and refresh in background
+        # so HTTP visitors NEVER block waiting on a catalog rescan.
+        if _RADAR_REFRESH_THREAD is None or not _RADAR_REFRESH_THREAD.is_alive():
+            def _bg_refresh() -> None:
+                try:
+                    _perform_radar_scan(sne_dirs, base_key, rev_token, max_age_days)
+                except Exception:
+                    pass
+            _RADAR_REFRESH_THREAD = threading.Thread(target=_bg_refresh, name="radar-refresh", daemon=True)
+            _RADAR_REFRESH_THREAD.start()
         return _RADAR_CACHE[:limit]
+
+    return _perform_radar_scan(sne_dirs, base_key, rev_token, max_age_days)[:limit]
 
 
 def _solar_ra_dec_deg(jd: float) -> tuple[float, float]:
@@ -603,9 +634,19 @@ def compute_observability_for_targets(
     lat_deg = site["lat"]
     lon_deg = site["lon"]
 
+    use_cache = now is None and targets is not None and len(targets) > 0
     now_dt = now if now is not None else datetime.now(timezone.utc)
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=timezone.utc)
+
+    cache_key = None
+    if use_cache:
+        first_name = targets[0].get("name", "") if targets else ""
+        cache_key = (obs_key, _RADAR_CACHE_GEN, int(now_dt.timestamp() // 300), len(targets), first_name)
+        with _OBS_CACHE_LOCK:
+            cached = _OBS_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
 
     time_steps, dt_hr = _astronomical_dark_steps(lat_deg, lon_deg, now_dt)
     night_dark_hours = round(len(time_steps) * dt_hr, 1)
@@ -649,6 +690,12 @@ def compute_observability_for_targets(
         t_copy["dark_night_hours"] = night_dark_hours
         t_copy["is_observable_tonight"] = obs_hours >= 1.0
         enriched.append(t_copy)
+
+    if cache_key is not None:
+        with _OBS_CACHE_LOCK:
+            if len(_OBS_CACHE) > 32:
+                _OBS_CACHE.clear()
+            _OBS_CACHE[cache_key] = enriched
 
     return enriched
 

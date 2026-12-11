@@ -822,6 +822,49 @@ class CatalogStore:
         except sqlite3.Error:
             return None
 
+    def existing_names(self, names: Iterable[str]) -> set[str]:
+        """Return the subset of ``names`` already present in ``events`` or ``keys``.
+
+        Batched in 400-item SQL ``IN`` clauses to avoid O(N) per-row query
+        storms when merging thousands of recent-catalog rows on /api/transients.
+        """
+        if not self._ready:
+            return set()
+        raw_list = [str(n) for n in names if n]
+        if not raw_list:
+            return set()
+        found: set[str] = set()
+        try:
+            conn = self._conn()
+            # 1. Exact primary-key hits in events (fastest)
+            for i in range(0, len(raw_list), 400):
+                chunk = raw_list[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT name FROM events WHERE name IN ({placeholders})", chunk
+                ):
+                    found.add(r[0])
+            # 2. Check normalized aliases in keys for any remaining names
+            missing = [n for n in raw_list if n not in found]
+            if missing:
+                norm_to_orig: dict[str, list[str]] = {}
+                for n in missing:
+                    k = _norm_key(n)
+                    if k:
+                        norm_to_orig.setdefault(k, []).append(n)
+                keys_list = list(norm_to_orig.keys())
+                for i in range(0, len(keys_list), 400):
+                    chunk = keys_list[i : i + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for r in conn.execute(
+                        f"SELECT key FROM keys WHERE key IN ({placeholders})", chunk
+                    ):
+                        for orig in norm_to_orig.get(r[0], ()):
+                            found.add(orig)
+        except sqlite3.Error:
+            return found
+        return found
+
     def count(self) -> int:
         if not self._ready:
             return 0

@@ -190,3 +190,63 @@ def test_bulk_upsert_does_not_throw_ioerr_lock_or_starve_concurrent_readers(tmp_
     assert errors == []
     assert elapsed_ms < 5000.0
     assert max_read_ms < 1000.0
+
+
+def test_existing_names_batched_lookup_fast_for_3000_recent_rows(tmp_path: Path) -> None:
+    import time
+    from serve import catalog_store
+
+    seed = tmp_path / "seed.json"
+    seed.write_text(
+        json.dumps([{"name": f"AT2026r{i:04d}", "discoverdate": [{"value": "2026/12/10"}]} for i in range(500)]),
+        encoding="utf-8",
+    )
+    store = catalog_store.CatalogStore(tmp_path / "catalog.db")
+    assert store.build([seed]) is True
+    try:
+        probe = [f"AT2026r{i:04d}" for i in range(3000)]
+        t0 = time.time()
+        found = store.existing_names(probe)
+        elapsed_ms = (time.time() - t0) * 1000.0
+    finally:
+        store.close()
+
+    assert len(found) == 500
+    assert "AT2026r0000" in found
+    assert "AT2026r2999" not in found
+    assert elapsed_ms < 500.0
+
+
+def test_cone_search_incrementally_refreshes_runtime_overlays(monkeypatch, tmp_path: Path) -> None:
+    from serve import cone_search
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    rt_dir = tmp_path / "runtime"
+    rt_dir.mkdir()
+    (data_dir / "catalog.min.json").write_text(
+        json.dumps([
+            {"name": "SN2026old", "ra": [{"value": "10:00:00"}], "dec": [{"value": "+10:00:00"}], "discoverdate": [{"value": "2026/11/08"}]}
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SNE_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("SNE_RUNTIME_DIR", str(rt_dir))
+    monkeypatch.setattr(cone_search, "_BAKED_CAT", data_dir / "catalog.min.json")
+    monkeypatch.setattr(cone_search, "_SPATIAL_INDEX", [])
+    monkeypatch.setattr(cone_search, "_SPATIAL_SEEN", set())
+    monkeypatch.setattr(cone_search, "_OVERLAY_SIGS", {})
+    monkeypatch.setattr(cone_search, "_LAST_OVERLAY_CHECK", 0.0)
+    monkeypatch.setattr(cone_search, "_INDEX_INITIALIZED", False)
+
+    assert cone_search.init_cone_index() == 1
+
+    # Now pull_recent writes a brand-new Dec 2026 discovery to recent-catalog.min.json
+    (rt_dir / "recent-catalog.min.json").write_text(
+        json.dumps([
+            {"name": "AT2026alze", "ra": [{"value": "09:46:41.88"}], "dec": [{"value": "-24:32:11.8"}], "discoverdate": [{"value": "2026/12/05"}]}
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cone_search, "_LAST_OVERLAY_CHECK", 0.0)
+    assert cone_search.init_cone_index() == 2

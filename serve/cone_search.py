@@ -25,6 +25,9 @@ _BAKED_CAT = ROOT / "serve/www/astrocats/astrocats/supernovae/output/catalog.min
 
 # In-memory spatial index: list of (x, y, z, ra_deg, dec_deg, meta_summary)
 _SPATIAL_INDEX: list[tuple[float, float, float, float, float, dict[str, Any]]] = []
+_SPATIAL_SEEN: set[str] = set()
+_OVERLAY_SIGS: dict[str, tuple[int, int]] = {}
+_LAST_OVERLAY_CHECK: float = 0.0
 _INDEX_INITIALIZED = False
 _INDEX_LOCK = threading.Lock()
 _INDEX_STATUS = "uninitialized"  # ok | empty | missing_catalog | error
@@ -237,6 +240,66 @@ def _append_event(pts: list, seen: set[str], ev: dict) -> None:
     ))
 
 
+def _runtime_overlay_paths() -> list[Path]:
+    out: list[Path] = []
+    runtime = (os.environ.get("SNE_RUNTIME_DIR") or "").strip()
+    if not runtime:
+        try:
+            from data_paths import resolve_runtime_dir
+        except ImportError:
+            try:
+                from serve.data_paths import resolve_runtime_dir
+            except ImportError:
+                resolve_runtime_dir = None  # type: ignore
+        if resolve_runtime_dir is not None:
+            try:
+                runtime = str(resolve_runtime_dir())
+            except Exception:
+                runtime = ""
+    if runtime:
+        for name in ("recent-catalog.min.json", "published-updates.min.json"):
+            p = Path(runtime) / name
+            if p.is_file():
+                out.append(p)
+    return out
+
+
+def _refresh_runtime_overlays() -> None:
+    """Incrementally append newly published runtime discoveries into _SPATIAL_INDEX."""
+    global _LAST_OVERLAY_CHECK
+    now = time.time()
+    if (now - _LAST_OVERLAY_CHECK) < 30.0:
+        return
+    overlays = _runtime_overlay_paths()
+    if not overlays:
+        _LAST_OVERLAY_CHECK = now
+        return
+    changed: list[tuple[Path, str, tuple[int, int]]] = []
+    for p in overlays:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        sig = (st.st_mtime_ns, st.st_size)
+        k = str(p)
+        if _OVERLAY_SIGS.get(k) != sig:
+            changed.append((p, k, sig))
+    if not changed:
+        _LAST_OVERLAY_CHECK = now
+        return
+    with _INDEX_LOCK:
+        for p, k, sig in changed:
+            if _OVERLAY_SIGS.get(k) == sig:
+                continue
+            try:
+                for ev in _iter_catalog(p):
+                    _append_event(_SPATIAL_INDEX, _SPATIAL_SEEN, ev)
+                _OVERLAY_SIGS[k] = sig
+            except Exception:
+                pass
+        _LAST_OVERLAY_CHECK = time.time()
+
+
 def init_cone_index() -> int:
     """Initialize the 3D unit vector spatial index from the volume catalog.
 
@@ -245,8 +308,9 @@ def init_cone_index() -> int:
     ~110k events. Streams sources so startup does not allocate a second full
     copy of the catalog.
     """
-    global _SPATIAL_INDEX, _INDEX_INITIALIZED, _INDEX_STATUS, _INDEX_ERROR
+    global _SPATIAL_INDEX, _SPATIAL_SEEN, _INDEX_INITIALIZED, _INDEX_STATUS, _INDEX_ERROR, _LAST_OVERLAY_CHECK
     if _INDEX_INITIALIZED:
+        _refresh_runtime_overlays()
         return len(_SPATIAL_INDEX)
 
     with _INDEX_LOCK:
@@ -256,6 +320,7 @@ def init_cone_index() -> int:
         sources = _resolve_catalog_paths()
         if not sources:
             _SPATIAL_INDEX = []
+            _SPATIAL_SEEN = set()
             _INDEX_INITIALIZED = True
             _INDEX_STATUS = "missing_catalog"
             _INDEX_ERROR = "No catalog.min.json(.gz) found under SNE_DATA_DIR or baked path"
@@ -269,8 +334,15 @@ def init_cone_index() -> int:
             for src in sources:
                 for ev in _iter_catalog(src):
                     _append_event(pts, seen, ev)
+                if src.name in ("recent-catalog.min.json", "published-updates.min.json"):
+                    try:
+                        st = src.stat()
+                        _OVERLAY_SIGS[str(src)] = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        pass
         except Exception as exc:  # noqa: BLE001
             _SPATIAL_INDEX = []
+            _SPATIAL_SEEN = set()
             _INDEX_INITIALIZED = True
             _INDEX_STATUS = "error"
             _INDEX_ERROR = str(exc)
@@ -278,7 +350,9 @@ def init_cone_index() -> int:
             return 0
 
         _SPATIAL_INDEX = pts
+        _SPATIAL_SEEN = seen
         _INDEX_INITIALIZED = True
+        _LAST_OVERLAY_CHECK = time.time()
         if not pts:
             _INDEX_STATUS = "empty"
             _INDEX_ERROR = f"Catalog sources readable but yielded 0 points: {[str(s) for s in sources]}"

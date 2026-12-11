@@ -5582,6 +5582,19 @@ def _warm_catalog_store() -> None:
             f"db={store.db_path}",
             flush=True,
         )
+        # Pre-warm Observers Radar cache in this startup thread so the very
+        # first visitor to /radar never pays a cold scan.
+        if scan_catalog_targets is not None and compute_observability_for_targets is not None:
+            try:
+                _t_r = time.time()
+                _r_targets = scan_catalog_targets()
+                compute_observability_for_targets(_r_targets, obs_key="keck")
+                print(
+                    f"[Radar] pre-warmed {len(_r_targets)} targets in {time.time() - _t_r:.2f}s",
+                    flush=True,
+                )
+            except Exception as _r_exc:
+                print(f"[Radar] warmup skipped: {_r_exc}", flush=True)
     except Exception as exc:
         print(f"[CatalogStore] warmup failed: {exc}", flush=True)
 

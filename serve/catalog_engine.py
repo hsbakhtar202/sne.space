@@ -239,24 +239,40 @@ def _prefer_authoritative_query_item(
     return store_item
 
 
+_RECENT_ITEMS_CACHE_LOCK = threading.Lock()
+_RECENT_ITEMS_CACHE_KEY: tuple[str, int, int] | None = None
+_RECENT_ITEMS_CACHE_VAL: list[dict[str, Any]] = []
+
+
 def _load_recent_query_items() -> list[dict[str, Any]]:
+    global _RECENT_ITEMS_CACHE_KEY, _RECENT_ITEMS_CACHE_VAL
     path = _runtime_recent_path()
-    if not path.is_file():
-        return []
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        st = path.stat()
+    except OSError:
         return []
-    if not isinstance(raw, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for row in raw:
-        if not isinstance(row, dict):
-            continue
-        item = _catalog_item_to_query_item(row)
-        if item is not None:
-            out.append(item)
-    return out
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if _RECENT_ITEMS_CACHE_KEY == key:
+        return _RECENT_ITEMS_CACHE_VAL
+    with _RECENT_ITEMS_CACHE_LOCK:
+        if _RECENT_ITEMS_CACHE_KEY == key:
+            return _RECENT_ITEMS_CACHE_VAL
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for row in raw:
+            if not isinstance(row, dict):
+                continue
+            item = _catalog_item_to_query_item(row)
+            if item is not None:
+                out.append(item)
+        _RECENT_ITEMS_CACHE_KEY = key
+        _RECENT_ITEMS_CACHE_VAL = out
+        return out
 
 
 def _recent_passes_filters(
@@ -345,6 +361,20 @@ def _merge_recent_into_query_result(
 
     store_items = list(result.get("items") or [])
     store_by_name = {it["name"]: it for it in store_items if it.get("name")}
+
+    # Single batched membership check against CatalogStore instead of 2x N+1
+    # per-row canonical_name() SQLite queries (which took >15s at ~3,000 rows).
+    candidate_names = [r["name"] for r in recent if r.get("name") and r["name"] not in store_by_name]
+    if store is not None and candidate_names:
+        if hasattr(store, "existing_names"):
+            in_store_elsewhere: set[str] = store.existing_names(candidate_names)
+        elif hasattr(store, "canonical_name"):
+            in_store_elsewhere = {n for n in candidate_names if store.canonical_name(n) is not None}
+        else:
+            in_store_elsewhere = set()
+    else:
+        in_store_elsewhere = set()
+
     # Provenance merge: newer publish_revision wins; unrevisioned recent stubs
     # must not hide CatalogStore rows (P0A production defect).
     merged_pool: list[dict[str, Any]] = []
@@ -355,7 +385,7 @@ def _merge_recent_into_query_result(
             continue
         if name in store_by_name:
             chosen = _prefer_authoritative_query_item(store_by_name[name], r)
-        elif store is not None and hasattr(store, "canonical_name") and store.canonical_name(name) is not None:
+        elif name in in_store_elsewhere:
             # Already in CatalogStore (on another page for this sort/filter); do not force onto page 1.
             continue
         else:
@@ -392,15 +422,12 @@ def _merge_recent_into_query_result(
         merged_pool.sort(key=lambda x: int(x.get("spec") or 0), reverse=reverse)
 
     store_total = int(result.get("total") or 0)
-    store_names = {i.get("name") for i in store_items}
-    if store is not None and hasattr(store, "canonical_name"):
-        recent_only = sum(
-            1
-            for r in recent
-            if r["name"] not in store_names and store.canonical_name(r["name"]) is None
-        )
-    else:
-        recent_only = sum(1 for r in recent if r["name"] not in store_names)
+    store_names = set(store_by_name.keys())
+    recent_only = sum(
+        1
+        for r in recent
+        if r.get("name") and r["name"] not in store_names and r["name"] not in in_store_elsewhere
+    )
     extra = 0
     if not (q or "").strip() and (not type_filter or type_filter in ("", "all", "any")):
         extra = recent_only
