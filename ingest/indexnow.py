@@ -221,13 +221,25 @@ def collect_priority_urls(limit: int = 500, *, include_stories: bool = True) -> 
             conn.execute("PRAGMA query_only=ON")
             try:
                 rows = conn.execute(
-                    "SELECT name, phot, type FROM events ORDER BY date_sort DESC, phot DESC LIMIT ?",
+                    """
+                    SELECT name, phot, spec, type
+                    FROM events
+                    ORDER BY
+                      CASE WHEN date_sort >= '2026' THEN 3
+                           WHEN spec > 0 AND phot >= 10 THEN 2
+                           WHEN phot >= 10 OR (type != '' AND lower(type) NOT IN ('?', '—', 'unclassified', 'candidate')) THEN 1
+                           ELSE 0 END DESC,
+                      (CASE WHEN spec > 0 THEN 1 ELSE 0 END) DESC,
+                      phot DESC,
+                      date_sort DESC
+                    LIMIT ?
+                    """,
                     (max(1, int(limit)),),
                 ).fetchall()
             finally:
                 conn.close()
             if rows:
-                for nm, phot, ctype in rows:
+                for nm, phot, spec, ctype in rows:
                     if nm:
                         names.append(str(nm))
                 break
