@@ -3220,7 +3220,7 @@ def _render_logs_page(current_ip: str = "", current_client: dict | None = None) 
       <a href="/logs?mcp=1" class="btn" target="_blank">⚡ MCP Tool Log</a>
       <a href="/api/stats" class="btn" target="_blank">📊 JSON Telemetry</a>
       <a href="/" class="btn">🔭 Catalog</a>
-      <button onclick="document.cookie='sne_logs_auth=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; window.location.reload();" class="btn" style="border-color:#ef4444;color:#fca5a5;">🔒 Lock</button>
+      <a href="/logs?logout=1" class="btn" style="border-color:#ef4444;color:#fca5a5;">🔒 Lock</a>
     </div>
   </div>
 
@@ -3851,32 +3851,48 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _ops_auth_secret(self) -> str:
         """Operator password for /logs and /api/internal/* — env only, no default."""
-        return (os.environ.get("SNE_HEALTH_AUTH") or "").strip()
+        val = (os.environ.get("SNE_HEALTH_AUTH") or "").strip()
+        # EasyPanel/Docker env UIs sometimes preserve wrapping quotes if pasted as "secret"
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1].strip()
+        return val
 
     def _check_logs_auth(self, query: dict) -> bool:
         """Verify authentication for the logs dashboard.
 
         Supports (secret from ``SNE_HEALTH_AUTH`` only):
         1. Query param: ?auth=… or ?password=… or ?key=…
-        2. HTTP Cookie: sne_logs_auth=…
-        3. HTTP Basic Authorization header password
+        2. HTTP Cookie: sne_logs_auth=… (raw or URL-encoded)
+        3. HTTP Basic or Bearer Authorization header
         """
+        import hmac
         secret = self._ops_auth_secret()
         if not secret:
             return False
 
         # 1. Check query parameters
         p_param = query.get("auth", query.get("password", query.get("key", [""])))[0].strip()
-        if p_param and p_param == secret:
+        if p_param and hmac.compare_digest(p_param, secret):
             return True
 
-        # 2. Check Cookie header
+        # 2. Check Cookie header (support both raw and URL-encoded values)
         cookie_header = self.headers.get("Cookie", "")
-        if f"sne_logs_auth={secret}" in cookie_header:
-            return True
+        if cookie_header:
+            for part in cookie_header.split(";"):
+                if "=" not in part:
+                    continue
+                k, v = part.split("=", 1)
+                if k.strip() == "sne_logs_auth":
+                    v_clean = v.strip()
+                    if hmac.compare_digest(v_clean, secret) or hmac.compare_digest(urllib.parse.unquote(v_clean), secret):
+                        return True
 
-        # 3. Check HTTP Basic Authorization header
+        # 3. Check HTTP Bearer or Basic Authorization header
         auth_header = self.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            tok = auth_header[7:].strip()
+            if tok and hmac.compare_digest(tok, secret):
+                return True
         if auth_header.startswith("Basic "):
             try:
                 raw_b64 = auth_header[6:].strip()
@@ -3884,9 +3900,9 @@ class Handler(SimpleHTTPRequestHandler):
                 # format is username:password
                 if ":" in decoded:
                     _, pwd = decoded.split(":", 1)
-                    if pwd.strip() == secret:
+                    if hmac.compare_digest(pwd.strip(), secret):
                         return True
-                elif decoded.strip() == secret:
+                elif hmac.compare_digest(decoded.strip(), secret):
                     return True
             except Exception:
                 pass
@@ -3895,7 +3911,18 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _render_logs_auth_challenge(self, invalid: bool = False) -> bytes:
         """Render a sleek login gateway challenge for /logs."""
-        err_msg = '<div style="background:rgba(239,68,68,0.15);border:1px solid #ef4444;color:#fca5a5;padding:0.75rem 1rem;border-radius:8px;font-size:0.88rem;margin-bottom:1.25rem;">❌ Incorrect password. Please try again.</div>' if invalid else ''
+        if not self._ops_auth_secret():
+            err_msg = (
+                '<div style="background:rgba(245,158,11,0.15);border:1px solid #f59e0b;'
+                'color:#fde68a;padding:0.75rem 1rem;border-radius:8px;font-size:0.86rem;'
+                'margin-bottom:1.25rem;text-align:left;">⚠️ <strong>SNE_HEALTH_AUTH</strong> '
+                'is not set in this container\'s environment. Add <code>SNE_HEALTH_AUTH=...</code> '
+                'in EasyPanel → Environment, then Save &amp; Deploy.</div>'
+            )
+        elif invalid:
+            err_msg = '<div style="background:rgba(239,68,68,0.15);border:1px solid #ef4444;color:#fca5a5;padding:0.75rem 1rem;border-radius:8px;font-size:0.88rem;margin-bottom:1.25rem;">❌ Incorrect password. Please try again.</div>'
+        else:
+            err_msg = ''
         page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -4063,18 +4090,19 @@ class Handler(SimpleHTTPRequestHandler):
                 entered_pwd = ""
 
             secret = self._ops_auth_secret()
-            if secret and entered_pwd == secret:
-                # Valid password: set cookie and redirect with 303 See Other
+            import hmac
+            if secret and hmac.compare_digest(entered_pwd, secret):
+                # Valid password: set URL-encoded cookie and redirect with 303 See Other
+                encoded_secret = urllib.parse.quote(secret, safe="")
                 self._send(303, "text/html; charset=utf-8", b"", {
                     "Location": "/logs",
-                    "Set-Cookie": f"sne_logs_auth={secret}; Path=/; HttpOnly; SameSite=Lax",
+                    "Set-Cookie": f"sne_logs_auth={encoded_secret}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800",
                     "Cache-Control": "no-store, no-cache, must-revalidate"
                 })
                 return
             else:
                 challenge_body = self._render_logs_auth_challenge(invalid=True)
                 self._send(401, "text/html; charset=utf-8", challenge_body, {
-                    "WWW-Authenticate": 'Basic realm="sne.space Logs Console"',
                     "Cache-Control": "no-store, no-cache, must-revalidate"
                 })
                 return
@@ -4291,7 +4319,6 @@ class Handler(SimpleHTTPRequestHandler):
             # or allow if authenticated
             if not self._check_logs_auth(query):
                 self._send(401, "application/json; charset=utf-8", b'{"error":"Unauthorized. Access requires password."}', {
-                    "WWW-Authenticate": 'Basic realm="sne.space Logs Console"',
                     "Cache-Control": "no-store, no-cache, must-revalidate"
                 })
                 return
@@ -4350,10 +4377,16 @@ class Handler(SimpleHTTPRequestHandler):
 
         # Check Authentication for Logs console and administrative downloads
         if path in ("/logs", "/logs/", "/admin/logs", "/logs/mcp", "/api/mcp/activity"):
+            if query.get("logout", [""])[0] in ("1", "true"):
+                self._send(303, "text/html; charset=utf-8", b"", {
+                    "Location": "/logs",
+                    "Set-Cookie": "sne_logs_auth=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+                    "Cache-Control": "no-store, no-cache, must-revalidate"
+                })
+                return
             if not self._check_logs_auth(query):
                 challenge_body = self._render_logs_auth_challenge()
                 self._send(401, "text/html; charset=utf-8", challenge_body, {
-                    "WWW-Authenticate": 'Basic realm="sne.space Logs Console"',
                     "Cache-Control": "no-store, no-cache, must-revalidate"
                 })
                 return
