@@ -394,7 +394,7 @@ def cone_search(
             sep_rad = math.acos(max(-1.0, min(1.0, dot)))
             sep_arcsec = math.degrees(sep_rad) * 3600.0
 
-            hit = dict(meta)
+            hit = {k: v for k, v in meta.items() if not k.startswith("_")}
             hit["ra"] = t_ra
             hit["dec"] = t_dec
             hit["separation_arcsec"] = round(sep_arcsec, 2)

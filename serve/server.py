@@ -2550,17 +2550,45 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
             canon_map, alias_map = _names_maps()
             q_clean = re.sub(r"[^a-zA-Z0-9]", "", q).lower()
             matches = []
-            for c_name, c_lower in canon_map.items():
-                if q_clean == c_lower:
-                    matches.append({"name": c_name, "match_type": "canonical_exact"})
-                    break
-            for a_clean, c_name in alias_map.items():
-                if q_clean == a_clean and not any(m["name"] == c_name for m in matches):
-                    matches.append({"name": c_name, "matched_alias": a_clean, "match_type": "alias_exact"})
-            if len(matches) < limit:
-                for c_name, c_lower in canon_map.items():
-                    if q_clean in c_lower and not any(m["name"] == c_name for m in matches):
-                        matches.append({"name": c_name, "match_type": "substring"})
+            seen_names: set[str] = set()
+            if q:
+                resolved_exact, _ = _resolve_event(q)
+                if resolved_exact:
+                    matches.append({"name": resolved_exact, "match_type": "canonical_exact"})
+                    seen_names.add(resolved_exact)
+            if q_clean:
+                for c_name, aliases in canon_map.items():
+                    if c_name in seen_names:
+                        continue
+                    c_clean = re.sub(r"[^a-zA-Z0-9]", "", c_name).lower()
+                    if q_clean == c_clean:
+                        matches.append({"name": c_name, "match_type": "canonical_exact"})
+                        seen_names.add(c_name)
+                        break
+                    if isinstance(aliases, list):
+                        for al in aliases:
+                            al_clean = re.sub(r"[^a-zA-Z0-9]", "", str(al)).lower()
+                            if q_clean == al_clean:
+                                matches.append({"name": c_name, "matched_alias": str(al), "match_type": "alias_exact"})
+                                seen_names.add(c_name)
+                                break
+                if len(matches) < limit:
+                    for c_name, aliases in canon_map.items():
+                        if c_name in seen_names:
+                            continue
+                        c_clean = re.sub(r"[^a-zA-Z0-9]", "", c_name).lower()
+                        matched_al = None
+                        if q_clean in c_clean:
+                            matches.append({"name": c_name, "match_type": "substring"})
+                            seen_names.add(c_name)
+                        elif isinstance(aliases, list):
+                            for al in aliases:
+                                if q_clean in re.sub(r"[^a-zA-Z0-9]", "", str(al)).lower():
+                                    matched_al = str(al)
+                                    break
+                            if matched_al:
+                                matches.append({"name": c_name, "matched_alias": matched_al, "match_type": "alias_substring"})
+                                seen_names.add(c_name)
                         if len(matches) >= limit:
                             break
             res_items = []
@@ -2714,10 +2742,12 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
         elif tool_name in ("spatial_cone_search", "cone_search", "search_by_coordinates"):
             ra = float(args.get("ra_deg", args.get("ra", 0)))
             dec = float(args.get("dec_deg", args.get("dec", 0)))
-            if "radius_arcmin" in args:
+            if "radius_arcsec" in args:
+                rad = float(args.get("radius_arcsec", 60.0)) / 3600.0
+            elif "radius_arcmin" in args:
                 rad = float(args.get("radius_arcmin", 5.0)) / 60.0
             else:
-                rad = float(args.get("radius_deg", args.get("radius", 0.1)))
+                rad = float(args.get("radius_deg", args.get("radius", args.get("sr", 0.1))))
             limit = int(args.get("limit", 25))
             if cone_search:
                 hits = cone_search(ra, dec, rad)
