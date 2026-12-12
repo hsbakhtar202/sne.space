@@ -4313,6 +4313,31 @@ class Handler(SimpleHTTPRequestHandler):
                        {"Cache-Control": "no-store"})
             return
 
+        # On-demand IndexNow submission for Bing / DuckDuckGo / Yandex fast indexing
+        if path == "/api/internal/indexnow":
+            if not self._check_logs_auth(query):
+                self._send(401, "application/json; charset=utf-8",
+                           b'{"error":"Unauthorized"}', {"Cache-Control": "no-store"})
+                return
+            try:
+                from ingest.indexnow import collect_priority_urls, submit_urls
+                try:
+                    limit = max(1, min(10000, int(query.get("limit", ["500"])[0])))
+                except ValueError:
+                    limit = 500
+                include_stories = query.get("stories", ["1"])[0].lower() not in ("0", "false", "no")
+                urls = collect_priority_urls(limit=limit, include_stories=include_stories)
+                res = submit_urls(urls, respect_cooldown=False)
+                res["queued_urls"] = len(urls)
+                self._send(200, "application/json; charset=utf-8",
+                           json.dumps(res, indent=2).encode("utf-8"),
+                           {"Cache-Control": "no-store"})
+            except Exception as exc:
+                self._send(500, "application/json; charset=utf-8",
+                           json.dumps({"error": str(exc)}).encode("utf-8"),
+                           {"Cache-Control": "no-store"})
+            return
+
         # Real-time API Telemetry & Stats Dashboard: /api/stats, /api/telemetry
         if path in ("/api/stats", "/api/telemetry"):
             # If the client is asking for full internal telemetry or polling stats, enforce auth if requested from outside logs
@@ -4613,6 +4638,17 @@ class Handler(SimpleHTTPRequestHandler):
             if r_file.is_file():
                 self._send(200, "text/plain; charset=utf-8", r_file.read_bytes())
                 return
+        # IndexNow ownership verification file: GET /<key>.txt
+        if path.endswith(".txt") and path.count("/") == 1 and len(path) >= 13:
+            try:
+                from ingest.indexnow import get_indexnow_key
+                _in_key = get_indexnow_key()
+                if path == f"/{_in_key}.txt":
+                    self._send(200, "text/plain; charset=utf-8", _in_key.encode("utf-8"),
+                               {"Cache-Control": "public, max-age=86400"})
+                    return
+            except Exception:
+                pass
         if path == "/llms.txt":
             f_llms = WWW / "llms.txt"
             if f_llms.is_file():
@@ -5235,6 +5271,16 @@ class Handler(SimpleHTTPRequestHandler):
                 # by the periodic ingest loop. Checking it here used to parse the
                 # entire event JSON on every single page view.
                 if resolved:
+                    canonical_path = (
+                        f"/sne/{urllib.parse.quote(resolved, safe='')}/story"
+                        if is_story
+                        else f"/sne/{urllib.parse.quote(resolved, safe='')}/"
+                    )
+                    # Consolidate alias, /event/, and missing-trailing-slash URLs to the
+                    # single canonical URL via 301 so crawlers never index duplicate titles/descriptions.
+                    if not enrich_req and path != canonical_path and urllib.parse.quote(path, safe="/") != canonical_path:
+                        self._redirect(301, canonical_path)
+                        return
                     if is_story and classify_event_tier is not None:
                         # Tier 3 Faint Data Record: redirect to canonical pro cockpit to protect index health
                         p_file = _find_event_json(resolved)
@@ -5243,7 +5289,7 @@ class Handler(SimpleHTTPRequestHandler):
                                 r_raw = json.loads(p_file.read_text(encoding="utf-8", errors="replace"))
                                 r_meta = next(iter(r_raw.values())) if len(r_raw) == 1 else r_raw.get(resolved, r_raw)
                                 if classify_event_tier(resolved, r_meta) == 3:
-                                    self._redirect(302, f"/sne/{urllib.parse.quote(resolved)}/")
+                                    self._redirect(302, f"/sne/{urllib.parse.quote(resolved, safe='')}/")
                                     return
                             except Exception:
                                 pass

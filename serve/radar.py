@@ -854,6 +854,7 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Observers Radar &amp; Target Feed — sne.space</title>
   <meta name="description" content="Live transient tracking feed for active supernovae, rising light curves, and unclassified targets observable tonight.">
+  <link rel="canonical" href="https://sne.space/radar">
   <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/json">
   <link rel="ard" href="/.well-known/ard.json" type="application/json">
   <link rel="webmcp-manifest" href="/.well-known/webmcp" type="application/json">

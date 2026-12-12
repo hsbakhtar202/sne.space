@@ -1022,6 +1022,13 @@ def _pull_recent_body(days: int = 40) -> int:
     # de-dupe while preserving order
     uniq_paths = list(dict.fromkeys(published_paths))
     _auto_publish_paths(uniq_paths)
+    # Notify Bing / DuckDuckGo / Yandex via IndexNow for newly published/updated events
+    if uniq_paths:
+        try:
+            from ingest.indexnow import submit_event_names_async
+            submit_event_names_async([p.stem for p in uniq_paths], include_story=False)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[IndexNow] notify skipped: {exc}", flush=True)
     print(f"Wrote {len(written)} events into {SUPERNOVAE_OUTPUT}", flush=True)
     return len(written)
 

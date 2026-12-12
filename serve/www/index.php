@@ -93,6 +93,23 @@ function _fmt_field_val($field): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>sne.space — Supernova & Transient Catalog</title>
 <meta name="description" content="sne.space is an independently operated astrophysical archive containing multi-band light curves, calibrated spectra, and metadata for over <?php echo $CAT_TOTAL_LABEL; ?> supernovae from 1000 AD to <?php echo $CAT_YEAR; ?>+. Maintained by the sne.space project.">
+<link rel="canonical" href="https://sne.space/">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "DataCatalog",
+  "name": "sne.space Supernova & Transient Catalog",
+  "description": "Open astrophysical archive indexing 110,000+ supernovae and cosmic transients with multi-band optical light curves, calibrated spectra, and host galaxy imaging.",
+  "url": "https://sne.space/",
+  "license": "https://creativecommons.org/licenses/by/4.0/",
+  "isAccessibleForFree": true,
+  "creator": {
+    "@type": "Organization",
+    "name": "sne.space",
+    "url": "https://sne.space/"
+  }
+}
+</script>
 <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/json">
 <link rel="ard" href="/.well-known/ard.json" type="application/json">
 <link rel="webmcp-manifest" href="/.well-known/webmcp" type="application/json">

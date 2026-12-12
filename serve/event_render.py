@@ -12,6 +12,7 @@ Implements Phase 1 & Phase 2 specifications from plan.md:
 """
 from __future__ import annotations
 
+import html as html_lib
 import json
 import math
 import re
@@ -1722,6 +1723,82 @@ def render_pro_cockpit(
             maxdate_val = float(maxdate)
 
     dist_mod_js = f"{dist_mod_val:.2f}" if dist_mod_val is not None else "null"
+    quoted_name = urllib.parse.quote(name, safe="")
+    canonical_url = f"https://sne.space/sne/{quoted_name}/"
+
+    # Build SEO-optimal cockpit <title> strictly between 36 and 60 characters
+    # (avoids both "title too short" <30 chars and "title too long" >60 chars).
+    _ct_clean = claimedtype if claimedtype and claimedtype not in ("—", "?", "unclassified", "Candidate") else ""
+    if _ct_clean:
+        _cand_title = f"{name} ({_ct_clean}) — Light Curve & Spectra | sne.space"
+        if len(_cand_title) > 60:
+            _cand_title = f"{name} ({_ct_clean}) — Supernova Data | sne.space"
+        if len(_cand_title) > 60:
+            _cand_title = f"{name} — Supernova Light Curve & Data | sne.space"
+    else:
+        _cand_title = f"{name} — Supernova Light Curve & Spectra | sne.space"
+    if len(_cand_title) > 60:
+        _cand_title = f"{name} — Supernova Catalog | sne.space"
+    if len(_cand_title) > 60:
+        _cand_title = _cand_title[:57].rstrip() + "..."
+    cockpit_title = html_lib.escape(_cand_title)
+
+    # Rich, unique meta description (~130-155 chars)
+    _desc_bits = [f"Supernova {name}"]
+    if _ct_clean:
+        _desc_bits[0] += f" ({_ct_clean})"
+    if discoverdate and discoverdate != "—":
+        _desc_bits.append(f"discovered {discoverdate}")
+    if host and host != "—":
+        _desc_bits.append(f"in host galaxy {host}")
+    if maxappmag and maxappmag != "—":
+        _desc_bits.append(f"peak mag {maxappmag}")
+    cockpit_desc_raw = (
+        ", ".join(_desc_bits)
+        + ": multi-band optical light curves, calibrated spectra, cosmology, and host imaging on sne.space."
+    )
+    cockpit_desc = html_lib.escape(cockpit_desc_raw[:160])
+
+    # Spec-compliant schema.org/Dataset JSON-LD (includes license, distribution, catalog)
+    _dataset_obj: dict = {
+        "@context": "https://schema.org",
+        "@type": "Dataset",
+        "name": f"Supernova {name} Optical Photometry and Spectroscopy",
+        "description": cockpit_desc_raw,
+        "url": canonical_url,
+        "identifier": name,
+        "license": "https://creativecommons.org/licenses/by/4.0/",
+        "isAccessibleForFree": True,
+        "keywords": [k for k in ["supernova", _ct_clean or claimedtype, "transient", "astrophysics", "light curve", "spectrum"] if k and k != "—"],
+        "creator": {
+            "@type": "Organization",
+            "name": "sne.space",
+            "url": "https://sne.space/",
+        },
+        "includedInDataCatalog": {
+            "@type": "DataCatalog",
+            "name": "sne.space Supernova & Transient Catalog",
+            "url": "https://sne.space/",
+        },
+        "distribution": [
+            {
+                "@type": "DataDownload",
+                "encodingFormat": "application/json",
+                "contentUrl": f"https://sne.space/sne/{quoted_name}.json",
+            },
+            {
+                "@type": "DataDownload",
+                "encodingFormat": "text/csv",
+                "contentUrl": f"https://sne.space/{quoted_name}/photometry?format=csv",
+            },
+        ],
+    }
+    if aliases:
+        _dataset_obj["alternateName"] = [str(a) for a in aliases[:10]]
+    _iso_m = re.match(r"^(\d{4})[/-](\d{2})[/-](\d{2})", str(discoverdate or ""))
+    if _iso_m:
+        _dataset_obj["datePublished"] = f"{_iso_m.group(1)}-{_iso_m.group(2)}-{_iso_m.group(3)}"
+    dataset_jsonld = json.dumps(_dataset_obj, ensure_ascii=False, indent=2)
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1746,17 +1823,18 @@ def render_pro_cockpit(
        crossorigin="anonymous"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{name} — sne.space Cockpit</title>
-  <meta name="description" content="Supernova {name} ({claimedtype}): Multi-band light curves, spectra, cosmology, and deep host imaging from the sne.space.">
-  <meta property="og:title" content="{name} — sne.space Cockpit">
-  <meta property="og:description" content="Supernova {name} ({claimedtype}): Multi-band light curves, spectra, cosmology, and deep host imaging.">
-  <meta property="og:image" content="https://sne.space/sne/{urllib.parse.quote(name)}/host.jpg">
-  <meta property="og:url" content="https://sne.space/sne/{urllib.parse.quote(name)}/">
+  <title>{cockpit_title}</title>
+  <meta name="description" content="{cockpit_desc}">
+  <link rel="canonical" href="{canonical_url}">
+  <meta property="og:title" content="{cockpit_title}">
+  <meta property="og:description" content="{cockpit_desc}">
+  <meta property="og:image" content="https://sne.space/sne/{quoted_name}/host.jpg">
+  <meta property="og:url" content="{canonical_url}">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="{name} ({claimedtype}) — sne.space">
-  <meta name="twitter:description" content="Multi-band light curves, calibrated spectra, and deep optical host imaging from sne.space.">
-  <meta name="twitter:image" content="https://sne.space/sne/{urllib.parse.quote(name)}/host.jpg">
+  <meta name="twitter:title" content="{cockpit_title}">
+  <meta name="twitter:description" content="{cockpit_desc}">
+  <meta name="twitter:image" content="https://sne.space/sne/{quoted_name}/host.jpg">
   <link rel="stylesheet" href="/assets/ia.css">
   <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/json">
   <link rel="ard" href="/.well-known/ard.json" type="application/json">
@@ -1766,19 +1844,7 @@ def render_pro_cockpit(
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 {ALADIN_LOADER_HTML}
   <script type="application/ld+json">
-  {{
-    "@context": "https://schema.org",
-    "@type": "Dataset",
-    "name": "Supernova {name} Optical Photometry and Spectroscopy",
-    "description": "Multi-band light curves, calibrated spectra, and derived cosmological parameters for {name} ({claimedtype}) in the sne.space.",
-    "url": "https://sne.space/sne/{urllib.parse.quote(name)}/",
-    "keywords": ["supernova", "{claimedtype}", "transient", "astrophysics", "light curve", "spectrum"],
-    "creator": {{
-      "@type": "Organization",
-      "name": "sne.space",
-      "url": "https://sne.space"
-    }}
-  }}
+{dataset_jsonld}
   </script>
 {cockpit_faq_jsonld}
   <style>
@@ -4596,6 +4662,17 @@ def render_story_mode(
   }}
   </script>"""
 
+    _story_quoted = urllib.parse.quote(name, safe="")
+    _story_canonical = f"https://sne.space/sne/{_story_quoted}/story"
+    _story_title_raw = f"{name}: Distance, Science & Viewing Guide — sne.space"
+    if len(_story_title_raw) > 60:
+        _story_title_raw = f"{name}: Supernova Story & Viewing Guide | sne.space"
+    if len(_story_title_raw) > 60:
+        _story_title_raw = f"{name} — Supernova Story & Guide | sne.space"
+    if len(_story_title_raw) > 60:
+        _story_title_raw = _story_title_raw[:57].rstrip() + "..."
+    _story_title = html_lib.escape(_story_title_raw)
+
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -4619,17 +4696,18 @@ def render_story_mode(
        crossorigin="anonymous"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{name}: What Happened, Distance &amp; Viewing Guide — sne.space</title>
+  <title>{_story_title}</title>
   <meta name="description" content="The story of supernova {name} ({claimedtype}): Discovered on {discoverdate}, located {dist_ly_str} away. How to see it and the science behind the explosion.">
-  <meta property="og:title" content="The Story of Supernova {name} — sne.space">
+  <link rel="canonical" href="{_story_canonical}">
+  <meta property="og:title" content="{_story_title}">
   <meta property="og:description" content="An extraordinary stellar explosion that occurred {dist_ly_str} away. Viewing guide and facts.">
-  <meta property="og:image" content="https://sne.space/sne/{urllib.parse.quote(name)}/host.jpg">
-  <meta property="og:url" content="https://sne.space/sne/{urllib.parse.quote(name)}/story">
+  <meta property="og:image" content="https://sne.space/sne/{_story_quoted}/host.jpg">
+  <meta property="og:url" content="{_story_canonical}">
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="The Story of Supernova {name}">
+  <meta name="twitter:title" content="{_story_title}">
   <meta name="twitter:description" content="Stellar explosion {dist_ly_str} away. Peak mag {maxappmag}. Backyard telescope viewing guide.">
-  <meta name="twitter:image" content="https://sne.space/sne/{urllib.parse.quote(name)}/host.jpg">
+  <meta name="twitter:image" content="https://sne.space/sne/{_story_quoted}/host.jpg">
   <link rel="stylesheet" href="/assets/ia.css">
   <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/json">
   <link rel="ard" href="/.well-known/ard.json" type="application/json">

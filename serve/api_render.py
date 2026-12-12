@@ -63,6 +63,7 @@ def render_api_docs_page() -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>API Documentation & Developer Protocols — sne.space</title>
   <meta name="description" content="Official documentation for the sne.space supernova & transient catalog REST APIs, OACAPI endpoints, IVOA Cone Search, WebMCP, and FastMCP servers.">
+  <link rel="canonical" href="https://sne.space/docs">
   <link rel="stylesheet" href="/assets/ia.css">
   <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/json">
   <link rel="ard" href="/.well-known/ard.json" type="application/json">

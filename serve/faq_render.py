@@ -203,8 +203,9 @@ def render_faq_page() -> str:
        crossorigin="anonymous"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Frequently Asked Questions — sne.space (sne.space)</title>
-  <meta name="description" content="Comprehensive astrophysics, API, AI agent (MCP/WebMCP), and observational astronomy FAQs for the sne.space (sne.space).">
+  <title>Frequently Asked Questions — sne.space Supernova Catalog</title>
+  <meta name="description" content="Comprehensive astrophysics, API, AI agent (MCP/WebMCP), and observational astronomy FAQs for the sne.space supernova catalog.">
+  <link rel="canonical" href="https://sne.space/faq">
   <link rel="stylesheet" href="/assets/ia.css">
   <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/json">
   <link rel="ard" href="/.well-known/ard.json" type="application/json">

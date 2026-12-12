@@ -194,6 +194,21 @@ def _extract_year(event: Dict) -> int:
     return 0
 
 
+def _extract_iso_date(event: Dict) -> str:
+    """Extract YYYY-MM-DD discovery date if valid, else empty string."""
+    d = event.get("discoverdate", "")
+    val = ""
+    if isinstance(d, list) and d:
+        val = d[0].get("value", "") if isinstance(d[0], dict) else str(d[0])
+    elif isinstance(d, str):
+        val = d
+    val = val.strip().replace("/", "-")
+    parts = val.split("-")
+    if len(parts) >= 3 and len(parts[0]) == 4 and parts[0].isdigit() and parts[1].isdigit() and parts[2][:2].isdigit():
+        return f"{parts[0]}-{parts[1].zfill(2)}-{parts[2][:2].zfill(2)}"
+    return ""
+
+
 def build_sitemaps() -> Dict[str, bytes]:
     """Generate all sitemap shards and the sitemap index."""
     today_str = datetime.date.today().isoformat()
@@ -202,10 +217,10 @@ def build_sitemaps() -> Dict[str, bytes]:
     # Buckets (all safely under Google's 50,000 URL / 50MB per-sitemap hard limits):
     # 1. historical_1: < 2015 (~28k)
     # 2. historical_2: 2015-2019 (~28k)
-    # 3. modern_1: 2020-2021 (~30k)
-    # 4. modern_2: 2022-2024 (~22k)
-    # 5. current: 2025-2029+ (~3k, daily updates + core pages)
-    # 6. stories: high-value consumer dossiers (capped at 45k)
+    # 3. modern_1: 2020-2021 (~39k)
+    # 4. modern_2: 2022-2024 (~13k)
+    # 5. current: 2025-2029+ (~3k, sorted newest-first with <lastmod> + core pages)
+    # 6. stories: high-value consumer dossiers (sorted richest & newest first, capped at 45k)
 
     MAX_URLS_PER_SHARD = 45000
 
@@ -214,9 +229,9 @@ def build_sitemaps() -> Dict[str, bytes]:
         "historical_2": [],
         "modern_1": [],
         "modern_2": [],
-        "current": [],
-        "stories": [],
     }
+    current_items: List[tuple[str, str]] = []  # (iso_date, safe_name)
+    story_candidates: List[tuple[int, int, str]] = []  # (score, year, safe_name)
 
     for ev in events:
         name = ev.get("name")
@@ -231,6 +246,7 @@ def build_sitemaps() -> Dict[str, bytes]:
 
         safe_name = urllib.parse.quote(raw_name, safe="")
         year = _extract_year(ev)
+        iso_date = _extract_iso_date(ev)
 
         if year < 2015:
             if len(buckets["historical_1"]) < MAX_URLS_PER_SHARD:
@@ -245,8 +261,7 @@ def build_sitemaps() -> Dict[str, bytes]:
             if len(buckets["modern_2"]) < MAX_URLS_PER_SHARD:
                 buckets["modern_2"].append(safe_name)
         else:
-            if len(buckets["current"]) < MAX_URLS_PER_SHARD - 10:
-                buckets["current"].append(safe_name)
+            current_items.append((iso_date or f"{year}-01-01", safe_name))
 
         # High-interest transients get Story Mode indexing
         photo_count = 0
@@ -258,15 +273,43 @@ def build_sitemaps() -> Dict[str, bytes]:
 
         claimed = ev.get("claimedtype", [{}])
         c_type = claimed[0].get("value", "") if isinstance(claimed, list) and claimed else ""
+        has_type = bool(c_type and c_type not in ("?", "—", "unclassified", "Candidate"))
 
-        if year >= 2020 or photo_count >= 10 or (c_type and c_type != "?"):
-            # Sample stories to keep stories sitemap lean and top-tier
-            if len(buckets["stories"]) < MAX_URLS_PER_SHARD:
-                buckets["stories"].append(safe_name)
+        if year >= 2020 or photo_count >= 10 or has_type:
+            richness = (1000 if has_type else 0) + min(photo_count, 500)
+            story_candidates.append((year, richness, safe_name))
+
+    # Sort current newest-first so crawlers hit the freshest discoveries first
+    current_items.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    current_items = current_items[: MAX_URLS_PER_SHARD - 10]
+
+    # Sort stories newest & richest first so Googlebot crawls top dossiers first
+    story_candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    buckets["stories"] = [s[2] for s in story_candidates[:MAX_URLS_PER_SHARD]]
 
     results: Dict[str, bytes] = {}
 
-    # Build individual urlsets (never emit an empty <urlset> with 0 <url> tags,
+    if current_items:
+        xml_lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+        ]
+        for core_path, core_prio in (("/", "1.0"), ("/radar", "0.95"), ("/docs", "0.8"), ("/faq", "0.8")):
+            xml_lines.append(
+                f"  <url><loc>{xml_escape(BASE_URL + core_path)}</loc>"
+                f"<lastmod>{today_str}</lastmod><changefreq>daily</changefreq>"
+                f"<priority>{core_prio}</priority></url>"
+            )
+        for iso_d, n in current_items:
+            loc = xml_escape(f"{BASE_URL}/sne/{n}/")
+            lastmod_tag = f"<lastmod>{iso_d}</lastmod>" if iso_d else ""
+            xml_lines.append(
+                f"  <url><loc>{loc}</loc>{lastmod_tag}<changefreq>daily</changefreq><priority>0.9</priority></url>"
+            )
+        xml_lines.append("</urlset>")
+        results["sitemap_current.xml"] = "\n".join(xml_lines).encode("utf-8")
+
+    # Build remaining urlsets (never emit an empty <urlset> with 0 <url> tags,
     # which Google Search Console rejects as "Missing XML tag: url")
     for shard_name, names in buckets.items():
         if not names:
@@ -275,18 +318,9 @@ def build_sitemaps() -> Dict[str, bytes]:
             '<?xml version="1.0" encoding="UTF-8"?>',
             '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
         ]
-        is_current = shard_name == "current"
         is_story = shard_name == "stories"
-        freq = "daily" if is_current else "monthly"
-        prio = "0.9" if is_current else ("0.8" if is_story else "0.6")
-
-        if is_current:
-            for core_path, core_prio in (("/", "1.0"), ("/radar", "0.95"), ("/docs", "0.8")):
-                xml_lines.append(
-                    f"  <url><loc>{xml_escape(BASE_URL + core_path)}</loc>"
-                    f"<lastmod>{today_str}</lastmod><changefreq>daily</changefreq>"
-                    f"<priority>{core_prio}</priority></url>"
-                )
+        freq = "monthly"
+        prio = "0.8" if is_story else "0.6"
 
         for n in names:
             loc = xml_escape(f"{BASE_URL}/sne/{n}/story" if is_story else f"{BASE_URL}/sne/{n}/")
