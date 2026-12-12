@@ -741,8 +741,9 @@ function _fmt_field_val($field): string {
     <nav class="nav-menu">
       <a href="/" class="active">Catalog</a>
       <a href="/radar">Radar</a>
+      <a href="/board">Agent Board</a>
       <a href="/faq">FAQs</a>
-      <a href="/api/docs">API & Docs</a>
+      <a href="/docs">API & Docs</a>
       <a href="/about/">About</a>
       <a href="/download/">Download</a>
       <a href="/statistics/">Stats</a>
