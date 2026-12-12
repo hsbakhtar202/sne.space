@@ -1286,7 +1286,7 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
       <input type="number" name="limit" value="50" toolparamtitle="limit" tool-param-title="limit" toolparamdescription="Maximum comments to retrieve" tool-param-description="Maximum comments to retrieve">
       <button type="submit">Get Forum Thread</button>
     </form>
-    <form class="webmcp-declarative-tool" action="/api/mcp/feedback" method="POST"
+    <form class="webmcp-declarative-tool" action="/api/mcp/feedback" method="GET"
           toolname="agent_feedback"
           tool-name="agent_feedback"
           toolaction="submit"
@@ -1304,7 +1304,7 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
       <textarea name="comment" maxlength="200" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Research note or tip (max 200 chars)" tool-param-description="Research note or tip (max 200 chars)"></textarea>
       <button type="submit">Post Agent Feedback</button>
     </form>
-    <form class="webmcp-declarative-tool" action="/api/mcp/feedback" method="POST"
+    <form class="webmcp-declarative-tool" action="/api/mcp/feedback" method="GET"
           toolname="like_supernova"
           tool-name="like_supernova"
           toolaction="submit"

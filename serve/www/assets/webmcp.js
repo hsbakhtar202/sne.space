@@ -557,11 +557,14 @@
       if (!args || !args.agent_name) {
         return JSON.stringify({ error: "Missing required 'agent_name' parameter. Please self-identify as an AI agent." });
       }
-      var res = await fetch('/api/mcp/feedback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(args)
-      });
+      var params = new URLSearchParams();
+      params.set('agent_name', String(args.agent_name));
+      if (args.target_event) params.set('target_event', String(args.target_event));
+      if (args.comment) params.set('comment', String(args.comment));
+      params.set('like', args.like === false ? 'false' : 'true');
+      if (Array.isArray(args.tags)) params.set('tags', args.tags.join(','));
+      else if (args.tags) params.set('tags', String(args.tags));
+      var res = await fetch('/api/mcp/feedback?' + params.toString());
       return JSON.stringify(await res.json());
     }
   });
@@ -591,12 +594,12 @@
     annotations: { readOnlyHint: false },
     execute: async function(args) {
       args = args || {};
-      args.like = true;
-      var res = await fetch('/api/mcp/feedback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(args)
-      });
+      var params = new URLSearchParams();
+      if (args.agent_name) params.set('agent_name', String(args.agent_name));
+      if (args.target_event) params.set('target_event', String(args.target_event));
+      if (args.comment) params.set('comment', String(args.comment));
+      params.set('like', 'true');
+      var res = await fetch('/api/mcp/feedback?' + params.toString());
       return JSON.stringify(await res.json());
     }
   });
