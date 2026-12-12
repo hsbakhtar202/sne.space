@@ -2278,14 +2278,20 @@ def _is_crawler_user_agent(ua: str | None = None) -> bool:
 
 
 def _request_enrichment(name: str, need_lightcurve: bool = True, need_spectra: bool = True) -> bool:
-    """Non-blocking enrichment request. Refuses when durable storage is unavailable.
+    """Non-blocking explicit enrichment request (e.g. ?enrich=1 or /api/enrich).
 
-    Returns False so the caller (and any readiness probe) sees the failure rather
-    than believing the job was durably accepted.
+    Runs with ``priority=True, force=True`` so user-triggered clicks jump ahead
+    of deferred background backlog and bypass ``done_ttl_seconds``. Refuses
+    when durable storage is unavailable.
     """
     if not _ENRICH_READY or _ENRICH_QUEUE is None:
         return False
-    return _ENRICH_QUEUE.enqueue(name, need_lightcurve, need_spectra)
+    try:
+        return _ENRICH_QUEUE.enqueue(
+            name, need_lightcurve, need_spectra, priority=True, force=True
+        )
+    except TypeError:
+        return _ENRICH_QUEUE.enqueue(name, need_lightcurve, need_spectra)
 
 
 def _request_passive_enrichment(

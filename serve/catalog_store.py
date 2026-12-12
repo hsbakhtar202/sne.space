@@ -822,11 +822,21 @@ class CatalogStore:
         except sqlite3.Error:
             return None
 
+    def db_signature(self) -> tuple[int, int | None, int, int]:
+        """Lightweight change-detection key for caches backed by this DB."""
+        cur_gen = _current_db_generation(self.db_path)
+        try:
+            st = self.db_path.stat()
+            return (cur_gen, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (cur_gen, None, 0, 0)
+
     def existing_names(self, names: Iterable[str]) -> set[str]:
         """Return the subset of ``names`` already present in ``events`` or ``keys``.
 
-        Batched in 400-item SQL ``IN`` clauses to avoid O(N) per-row query
-        storms when merging thousands of recent-catalog rows on /api/transients.
+        Runs inside a single read snapshot in 900-item SQL ``IN`` chunks to
+        avoid both O(N) query storms and repeated lock acquisition under
+        concurrent writes.
         """
         if not self._ready:
             return set()
@@ -834,11 +844,16 @@ class CatalogStore:
         if not raw_list:
             return set()
         found: set[str] = set()
+        in_tx = False
+        conn = None
         try:
             conn = self._conn()
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+                in_tx = True
             # 1. Exact primary-key hits in events (fastest)
-            for i in range(0, len(raw_list), 400):
-                chunk = raw_list[i : i + 400]
+            for i in range(0, len(raw_list), 900):
+                chunk = raw_list[i : i + 900]
                 placeholders = ",".join("?" for _ in chunk)
                 for r in conn.execute(
                     f"SELECT name FROM events WHERE name IN ({placeholders})", chunk
@@ -853,8 +868,8 @@ class CatalogStore:
                     if k:
                         norm_to_orig.setdefault(k, []).append(n)
                 keys_list = list(norm_to_orig.keys())
-                for i in range(0, len(keys_list), 400):
-                    chunk = keys_list[i : i + 400]
+                for i in range(0, len(keys_list), 900):
+                    chunk = keys_list[i : i + 900]
                     placeholders = ",".join("?" for _ in chunk)
                     for r in conn.execute(
                         f"SELECT key FROM keys WHERE key IN ({placeholders})", chunk
@@ -863,6 +878,12 @@ class CatalogStore:
                             found.add(orig)
         except sqlite3.Error:
             return found
+        finally:
+            if in_tx and conn is not None:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
         return found
 
     def count(self) -> int:
@@ -1048,10 +1069,13 @@ class CatalogStore:
         for attempt in range(2):
             try:
                 conn = self._conn()
-                total = conn.execute(
-                    f"SELECT COUNT(*) AS n FROM events{where_sql}", params
-                ).fetchone()
-                total_n = int(total["n"]) if total else 0
+                if not where and self._ready:
+                    total_n = int(self.census().get("events") or 0)
+                else:
+                    total = conn.execute(
+                        f"SELECT COUNT(*) AS n FROM events{where_sql}", params
+                    ).fetchone()
+                    total_n = int(total["n"]) if total else 0
                 pages = max(1, -(-total_n // limit))
                 page = min(page, pages)
                 offset = (page - 1) * limit
@@ -1263,8 +1287,13 @@ class CatalogStore:
                     except sqlite3.Error:
                         fts_enabled = False
 
+                    inserted_new = 0
                     for idx, row in enumerate(rows_in, 1):
                         name = row[0]
+                        if conn.execute(
+                            "SELECT 1 FROM events WHERE name = ? LIMIT 1", (name,)
+                        ).fetchone() is None:
+                            inserted_new += 1
                         old_keys = {
                             r[0]
                             for r in conn.execute(
@@ -1340,15 +1369,22 @@ class CatalogStore:
                         "INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
                         (str(int(time.time())),),
                     )
-                    # Keep event_count as max(existing, distinct names) — upserts
-                    # of existing rows must not inflate the counter.
+                    # Keep event_count accurate without a 110k-row COUNT(*) scan
+                    # inside the exclusive write lock on every small upsert.
                     try:
-                        n = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                        prev_row = conn.execute(
+                            "SELECT value FROM meta WHERE key = 'event_count'"
+                        ).fetchone()
+                        prev_n = int(prev_row[0]) if (prev_row and str(prev_row[0]).isdigit()) else 0
+                        if prev_n > 0:
+                            n = prev_n + inserted_new
+                        else:
+                            n = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
                         conn.execute(
                             "INSERT OR REPLACE INTO meta VALUES ('event_count', ?)",
                             (str(int(n)),),
                         )
-                    except sqlite3.Error:
+                    except (sqlite3.Error, ValueError, TypeError):
                         pass
                     # Refresh stored fingerprints for overlay files (including newly
                     # created published-updates.min.json / recent-catalog.min.json)

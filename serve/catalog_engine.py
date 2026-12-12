@@ -242,6 +242,8 @@ def _prefer_authoritative_query_item(
 _RECENT_ITEMS_CACHE_LOCK = threading.Lock()
 _RECENT_ITEMS_CACHE_KEY: tuple[str, int, int] | None = None
 _RECENT_ITEMS_CACHE_VAL: list[dict[str, Any]] = []
+_RECENT_IN_STORE_CACHE_KEY: tuple[Any, ...] | None = None
+_RECENT_IN_STORE_CACHE_VAL: frozenset[str] = frozenset()
 
 
 def _load_recent_query_items() -> list[dict[str, Any]]:
@@ -273,6 +275,40 @@ def _load_recent_query_items() -> list[dict[str, Any]]:
         _RECENT_ITEMS_CACHE_KEY = key
         _RECENT_ITEMS_CACHE_VAL = out
         return out
+
+
+def _recent_names_in_store(recent_all: list[dict[str, Any]], store: Any) -> set[str] | frozenset[str]:
+    """Return the subset of ``recent_all`` names already indexed in ``store``.
+
+    Cached by ``(_RECENT_ITEMS_CACHE_KEY, store.db_signature())`` so repeated
+    /api/transients?page=1 requests do 0 extra SQLite queries between writes.
+    """
+    global _RECENT_IN_STORE_CACHE_KEY, _RECENT_IN_STORE_CACHE_VAL
+    if store is None or not recent_all:
+        return frozenset()
+    db_sig_fn = getattr(store, "db_signature", None)
+    cache_key: tuple[Any, ...] | None = None
+    if callable(db_sig_fn) and _RECENT_ITEMS_CACHE_KEY is not None:
+        try:
+            cache_key = (_RECENT_ITEMS_CACHE_KEY, id(store), db_sig_fn())
+        except Exception:
+            cache_key = None
+    if cache_key is not None and _RECENT_IN_STORE_CACHE_KEY == cache_key:
+        return _RECENT_IN_STORE_CACHE_VAL
+    all_names = [r["name"] for r in recent_all if r.get("name")]
+    if not all_names:
+        return frozenset()
+    if hasattr(store, "existing_names"):
+        found = frozenset(store.existing_names(all_names))
+    elif hasattr(store, "canonical_name"):
+        found = frozenset(n for n in all_names if store.canonical_name(n) is not None)
+    else:
+        return frozenset()
+    if cache_key is not None:
+        with _RECENT_ITEMS_CACHE_LOCK:
+            _RECENT_IN_STORE_CACHE_KEY = cache_key
+            _RECENT_IN_STORE_CACHE_VAL = found
+    return found
 
 
 def _recent_passes_filters(
@@ -331,13 +367,19 @@ def _merge_recent_into_query_result(
     store: Any = None,
 ) -> dict[str, Any]:
     """Ensure runtime recent-catalog rows appear in /api/transients results."""
-    recent = _load_recent_query_items()
-    if not recent:
+    # Only rewrite page 1. Later pages are pure CatalogStore; short-circuit
+    # before loading or filtering recent-catalog.min.json.
+    page = max(1, int(page))
+    if page != 1:
+        return result
+
+    recent_all = _load_recent_query_items()
+    if not recent_all:
         return result
 
     recent = [
         r
-        for r in recent
+        for r in recent_all
         if _recent_passes_filters(
             r,
             q=q,
@@ -349,12 +391,6 @@ def _merge_recent_into_query_result(
     if not recent:
         return result
 
-    # Only rewrite page 1. Later pages are pure CatalogStore; once upsert lands,
-    # recent names sort into their true positions across the whole index.
-    page = max(1, int(page))
-    if page != 1:
-        return result
-
     limit = max(1, min(int(limit), 250))
     reverse = str(order).lower() == "desc"
     sort_key = str(sort).lower()
@@ -362,18 +398,9 @@ def _merge_recent_into_query_result(
     store_items = list(result.get("items") or [])
     store_by_name = {it["name"]: it for it in store_items if it.get("name")}
 
-    # Single batched membership check against CatalogStore instead of 2x N+1
-    # per-row canonical_name() SQLite queries (which took >15s at ~3,000 rows).
-    candidate_names = [r["name"] for r in recent if r.get("name") and r["name"] not in store_by_name]
-    if store is not None and candidate_names:
-        if hasattr(store, "existing_names"):
-            in_store_elsewhere: set[str] = store.existing_names(candidate_names)
-        elif hasattr(store, "canonical_name"):
-            in_store_elsewhere = {n for n in candidate_names if store.canonical_name(n) is not None}
-        else:
-            in_store_elsewhere = set()
-    else:
-        in_store_elsewhere = set()
+    # Cached membership set against CatalogStore: 0 SQLite queries between writes,
+    # and a single read-snapshot batch on cache miss.
+    in_store_elsewhere = _recent_names_in_store(recent_all, store)
 
     # Provenance merge: newer publish_revision wins; unrevisioned recent stubs
     # must not hide CatalogStore rows (P0A production defect).

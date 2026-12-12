@@ -267,7 +267,9 @@ def publish_event_paths(paths: Iterable[Path], *, catalog_db: Optional[Path] = N
         if db.is_file():
             from serve.catalog_store import CatalogStore
             store = CatalogStore(db)
-            store.load_existing()
+            # Do not call store.load_existing() here: it runs a 113k-row
+            # LIKE '%1987a%' scan on every publish. upsert_catalog_items()
+            # opens its own locked connection directly.
             upserted = store.upsert_catalog_items(items)
         _maybe_crash("sqlite")
 

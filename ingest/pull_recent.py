@@ -996,10 +996,27 @@ def _pull_recent_body(days: int = 40) -> int:
         _card_fill_from_body(card, ex_data.get(key, {}))
 
     _publish(written)
-    # Publish both newly enriched files and already-on-disk recent events so
-    # redshift / host / magnitude in event JSON reach CatalogStore (table columns).
+    # Publish newly enriched/written files plus any on-disk recent event whose
+    # file fingerprint is not yet marked published in publication_state.json.
+    # Skipping already-published unchanged files avoids re-upserting ~2,900
+    # rows under an exclusive SQLite write lock every 15 minutes.
+    try:
+        from ingest.publication import load_state as _load_pub_state
+        _pub_events = (_load_pub_state().get("events") or {})
+    except Exception:
+        _pub_events = {}
     for _cname, hit in on_disk.items():
-        published_paths.append(hit[0])
+        _hp = hit[0]
+        _pe = _pub_events.get(_cname)
+        if isinstance(_pe, dict) and _pe.get("publish_status") == "published":
+            _fp = _pe.get("fingerprint") or {}
+            try:
+                _st = _hp.stat()
+                if _fp.get("mtime_ns") == _st.st_mtime_ns and _fp.get("size") == _st.st_size:
+                    continue
+            except OSError:
+                pass
+        published_paths.append(_hp)
     # de-dupe while preserving order
     uniq_paths = list(dict.fromkeys(published_paths))
     _auto_publish_paths(uniq_paths)

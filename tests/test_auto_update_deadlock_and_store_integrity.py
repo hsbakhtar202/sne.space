@@ -298,3 +298,82 @@ def test_rochester_fallback_parsers_produce_valid_tns_rows() -> None:
     assert sn_row["Obj. Type"] == "SN Ia"
     assert sn_row["Redshift"] == "0.014410"
     assert pull_recent._row(sn_row) is not None
+
+
+def test_recent_names_in_store_cached_and_invalidates_on_upsert(tmp_path: Path, monkeypatch) -> None:
+    """/api/transients page=1 must cache existing_names() between writes and invalidate on upsert."""
+    from serve import catalog_engine
+    from serve.catalog_store import CatalogStore
+
+    def _item(name: str, phot: str = "2,0") -> dict:
+        return {
+            "name": name,
+            "discoverdate": [{"value": "2026/12/10"}],
+            "claimedtype": [{"value": "SN Ia"}],
+            "photolink": phot,
+            "spectralink": "0",
+        }
+
+    src = tmp_path / "catalog.min.json"
+    src.write_text(json.dumps([_item("SN2026a")]), encoding="utf-8")
+    recent_file = tmp_path / "recent-catalog.min.json"
+    recent_file.write_text(
+        json.dumps([_item("SN2026a"), _item("AT2026b")]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(catalog_engine, "_runtime_recent_path", lambda: recent_file)
+    monkeypatch.setattr(catalog_engine, "_RECENT_ITEMS_CACHE_KEY", None)
+    monkeypatch.setattr(catalog_engine, "_RECENT_IN_STORE_CACHE_KEY", None)
+
+    store = CatalogStore(tmp_path / "catalog.db")
+    store.build([src], force=True)
+
+    calls = {"n": 0}
+    orig_existing = store.existing_names
+
+    def _counting_existing(names):
+        calls["n"] += 1
+        return orig_existing(names)
+
+    monkeypatch.setattr(store, "existing_names", _counting_existing)
+    eng = catalog_engine.CatalogEngine()
+    eng.attach_store(store)
+
+    r1 = eng.query(page=1, limit=5)
+    r2 = eng.query(page=1, limit=5)
+    r_p2 = eng.query(page=2, limit=5)
+    assert calls["n"] == 1, "Repeat page=1 and page=2 must not re-run existing_names()"
+    assert r1["total"] == 2
+    assert r2["total"] == 2
+    assert r_p2["page"] == 1 or r_p2["total"] == 1
+
+    # Upserting AT2026b bumps DB generation + mtime and invalidates the cache.
+    store.upsert_catalog_items([_item("AT2026b")])
+    assert int(store.stats()["events"]) == 2
+    r3 = eng.query(page=1, limit=5)
+    assert calls["n"] == 2
+    assert r3["total"] == 2
+    # Overwriting an existing row must not inflate event_count.
+    store.upsert_catalog_items([_item("AT2026b", phot="7,0")])
+    assert int(store.stats()["events"]) == 2
+    store.close()
+
+
+def test_durable_queue_force_priority_bypasses_done_ttl(tmp_path: Path) -> None:
+    """Explicit ?enrich=1 (priority=True, force=True) must re-queue recently done jobs."""
+    from ingest.durable_enrich_queue import DurableEnrichmentQueue
+
+    q = DurableEnrichmentQueue(db=tmp_path / "enrich_queue.db", done_ttl_seconds=3600.0)
+    try:
+        assert q.enqueue("AT2026aljm", priority=False) is True
+        q._finish_ok("AT2026aljm")
+        # Passive enqueue within TTL is deduped
+        assert q.enqueue("AT2026aljm", priority=False, force=False) is False
+        # Explicit user click with force=True, priority=True re-queues immediately
+        assert q.enqueue("AT2026aljm", priority=True, force=True) is True
+        row = q._conn.execute(
+            "SELECT status, priority FROM enrich_jobs WHERE name = ?", ("AT2026aljm",)
+        ).fetchone()
+        assert row == ("queued", 1)
+    finally:
+        q.stop()

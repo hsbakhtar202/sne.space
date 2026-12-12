@@ -189,14 +189,16 @@ def scan_and_enqueue(
     src_idx = _source_state_index(db) if db else {}
     outcomes = _event_outcomes(db) if db else {}
 
-    # Candidate set: union of events known to the source log, outcomes, durable state,
-    # AND recent-catalog.min.json stubs (so discoveries beyond pull_recent's top-200
-    # deferred cap — e.g. 5–14 day old transients — are never blind-spotted).
-    candidates = set(src_idx) | set(outcomes)
+    # Candidate set: tracked events (source log, outcomes, durable publication state)
+    # get tier 0 so genuinely aged-out events are never starved by fresh stubs;
+    # recent-catalog.min.json-only stubs get tier 1 (oldest discoverdate first)
+    # so discoveries beyond pull_recent's top-200 cap still get picked up.
+    tracked_candidates = set(src_idx) | set(outcomes)
     try:
-        candidates |= set((publication.load_state().get("events") or {}).keys())
+        tracked_candidates |= set((publication.load_state().get("events") or {}).keys())
     except Exception:
         pass
+    recent_only_dates: dict[str, str] = {}
     try:
         from serve.data_paths import resolve_runtime_dir
 
@@ -205,29 +207,37 @@ def scan_and_enqueue(
             raw_rc = json.loads(rc_path.read_text(encoding="utf-8"))
             if isinstance(raw_rc, list):
                 for item in raw_rc:
-                    nm = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
-                    if nm:
-                        candidates.add(nm)
+                    if not isinstance(item, dict):
+                        continue
+                    nm = str(item.get("name") or "").strip()
+                    if nm and nm not in tracked_candidates:
+                        dd = item.get("discoverdate")
+                        if isinstance(dd, list) and dd:
+                            dd = dd[0].get("value", "") if isinstance(dd[0], dict) else str(dd[0])
+                        recent_only_dates[nm] = str(dd or "")
     except Exception:
         pass
 
-    eligible: list[tuple[str, float, str]] = []  # (name, oldest_ts, reason)
+    candidates = tracked_candidates | set(recent_only_dates)
+    eligible: list[tuple[int, float, str, str, str]] = []  # (tier, oldest_ts, date_sort, name, reason)
     for name in candidates:
         ok, reason = _eligibility(
             name, src_idx=src_idx, outcomes=outcomes, publication=publication, now=now
         )
         if not ok:
             continue
-        # Age = oldest source activity (0 if never fetched -> treat as oldest).
+        tier = 0 if name in tracked_candidates else 1
+        # Age = oldest source activity (0 if never fetched -> treat as oldest within tier).
         srcs = src_idx.get(name) or {}
         oldest = min((float(s.get("ts") or 0.0) for s in srcs.values()), default=0.0)
-        eligible.append((name, oldest, reason))
+        date_sort = recent_only_dates.get(name, "") if tier == 1 else ""
+        eligible.append((tier, oldest, date_sort, name, reason))
 
-    # OLDEST first (age-fair). Never-fetched (ts=0) sorts oldest.
-    eligible.sort(key=lambda t: (t[1], t[0]))
+    # Tier 0 (tracked aged-out) first, then Tier 1 (recent-catalog stubs), oldest first.
+    eligible.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
     chosen = eligible[: max(0, limit)]
     enq = 0
-    for name, _ts, _reason in chosen:
+    for _tier, _ts, _ds, name, _reason in chosen:
         try:
             accepted = queue.enqueue(name, priority=True) if aged_priority else queue.enqueue(name)
         except TypeError:
@@ -236,7 +246,7 @@ def scan_and_enqueue(
             enq += 1
 
     by_reason: dict[str, int] = {}
-    for _n, _t, r in chosen:
+    for _tier, _t, _ds, _n, r in chosen:
         by_reason[r.split(":")[0]] = by_reason.get(r.split(":")[0], 0) + 1
 
     return {
@@ -246,7 +256,7 @@ def scan_and_enqueue(
         "limit": limit,
         "scheduling": "age_fair_oldest_first",
         "reasons": by_reason,
-        "sample": [n for n, _t, _r in chosen[:25]],
+        "sample": [n for _tier, _t, _ds, n, _r in chosen[:25]],
     }
 
 

@@ -146,11 +146,13 @@ class DurableEnrichmentQueue:
         fetch_spectra: bool = True,
         *,
         priority: bool = False,
+        force: bool = False,
     ) -> bool:
         """Durably record a job. False when already queued/leased (deduped).
 
-        ``priority=True`` marks aged backlog so starvation-safe scheduling can
-        reserve capacity for it ahead of fresh discoveries.
+        ``priority=True`` marks aged or user-triggered jobs so starvation-safe
+        scheduling serves them ahead of background backlog. ``force=True``
+        bypasses ``done_ttl_seconds`` for explicit user re-enrich clicks.
         """
         if not name:
             return False
@@ -166,12 +168,13 @@ class DurableEnrichmentQueue:
                 if priority or aged:
                     with self._conn:
                         self._conn.execute(
-                            "UPDATE enrich_jobs SET priority=1, updated_at=? WHERE name=?",
-                            (now, name),
+                            "UPDATE enrich_jobs SET priority=1, not_before=CASE WHEN ? THEN 0 ELSE not_before END, updated_at=? WHERE name=?",
+                            (1 if force else 0, now, name),
                         )
+                    self._wake.notify()
                 self.deduped += 1
                 return False
-            if row is not None and row[0] in ("done", "failed"):
+            if not force and row is not None and row[0] in ("done", "failed"):
                 if (now - float(row[2] or 0.0)) < self.done_ttl_seconds:
                     self.deduped += 1
                     return False
