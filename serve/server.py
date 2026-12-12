@@ -131,14 +131,25 @@ except Exception:
         get_milkyway_extinction = None
 
 try:
-    from radar import render_radar_page, scan_catalog_targets, compute_observability_for_targets
+    from radar import (
+        render_radar_page,
+        scan_catalog_targets,
+        compute_observability_for_targets,
+        invalidate_radar_cache,
+    )
 except Exception:
     try:
-        from serve.radar import render_radar_page, scan_catalog_targets, compute_observability_for_targets
+        from serve.radar import (
+            render_radar_page,
+            scan_catalog_targets,
+            compute_observability_for_targets,
+            invalidate_radar_cache,
+        )
     except Exception:
         render_radar_page = None
         scan_catalog_targets = None
         compute_observability_for_targets = None
+        invalidate_radar_cache = None
 
 try:
     from cone_search import cone_search, format_votable, init_cone_index
@@ -5479,6 +5490,8 @@ def _recent_tns_loop() -> None:
             if int(count or 0) > 0:
                 _write_authoritative_catalog_stats()
                 _invalidate_page_cache()
+                if invalidate_radar_cache is not None:
+                    invalidate_radar_cache()
                 _TNS_LOOP_STATUS["successes"] = int(_TNS_LOOP_STATUS.get("successes") or 0) + 1
                 _TNS_LOOP_STATUS["last_success_at"] = round(time.time(), 1)
                 _TNS_LOOP_STATUS["last_error"] = None
@@ -5589,10 +5602,14 @@ def _warm_catalog_store() -> None:
             flush=True,
         )
         # Pre-warm Observers Radar cache in this startup thread so the very
-        # first visitor to /radar never pays a cold scan.
+        # first visitor to /radar never pays a cold scan. Invalidate first so
+        # any request that landed while catalog.db was still building cannot
+        # pin a stale 0-discovery fallback cache for 3 minutes.
         if scan_catalog_targets is not None and compute_observability_for_targets is not None:
             try:
                 _t_r = time.time()
+                if invalidate_radar_cache is not None:
+                    invalidate_radar_cache()
                 _r_targets = scan_catalog_targets()
                 compute_observability_for_targets(_r_targets, obs_key="keck")
                 print(
