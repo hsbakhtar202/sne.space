@@ -4553,10 +4553,23 @@ class Handler(SimpleHTTPRequestHandler):
         # Sitemaps Engine (Google 50,000 URLs per file compliant)
         if path == "/sitemap.xml" or (path.startswith("/sitemap_") and path.endswith(".xml")):
             s_name = path.lstrip("/")
+            _known_sitemaps = {
+                "sitemap.xml",
+                "sitemap_current.xml",
+                "sitemap_stories.xml",
+                "sitemap_modern_2.xml",
+                "sitemap_modern_1.xml",
+                "sitemap_historical_2.xml",
+                "sitemap_historical_1.xml",
+            }
             if get_sitemap is not None:
                 data = get_sitemap(s_name)
                 if data:
-                    self._send(200, "application/xml; charset=utf-8", data)
+                    self._send(200, "application/xml; charset=utf-8", data, {"Cache-Control": "public, max-age=3600"})
+                    return
+                if s_name in _known_sitemaps:
+                    # Never serve an empty 200 <urlset/> during startup warmup; ask crawlers to retry.
+                    self._send(503, "text/plain; charset=utf-8", b"Sitemap warming up, retry shortly", {"Retry-After": "30"})
                     return
             self._send(404, "text/plain", b"Sitemap not found")
             return

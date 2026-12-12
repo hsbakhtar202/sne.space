@@ -254,8 +254,11 @@ def build_sitemaps() -> Dict[str, bytes]:
 
     results: Dict[str, bytes] = {}
 
-    # Build individual urlsets
+    # Build individual urlsets (never emit an empty <urlset> with 0 <url> tags,
+    # which Google Search Console rejects as "Missing XML tag: url")
     for shard_name, names in buckets.items():
+        if not names:
+            continue
         xml_lines = [
             '<?xml version="1.0" encoding="UTF-8"?>',
             '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
@@ -273,11 +276,7 @@ def build_sitemaps() -> Dict[str, bytes]:
         xml_lines.append("</urlset>")
         results[f"sitemap_{shard_name}.xml"] = "\n".join(xml_lines).encode("utf-8")
 
-    # Build root sitemapindex
-    index_lines = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
-    ]
+    # Build root sitemapindex (only reference populated shards)
     shard_order = [
         "sitemap_current.xml",
         "sitemap_stories.xml",
@@ -286,12 +285,18 @@ def build_sitemaps() -> Dict[str, bytes]:
         "sitemap_historical_2.xml",
         "sitemap_historical_1.xml",
     ]
-    for s in shard_order:
-        index_lines.append(
-            f"  <sitemap><loc>{BASE_URL}/{s}</loc><lastmod>{today_str}</lastmod></sitemap>"
-        )
-    index_lines.append("</sitemapindex>")
-    results["sitemap.xml"] = "\n".join(index_lines).encode("utf-8")
+    populated_shards = [s for s in shard_order if s in results]
+    if populated_shards:
+        index_lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+        ]
+        for s in populated_shards:
+            index_lines.append(
+                f"  <sitemap><loc>{BASE_URL}/{s}</loc><lastmod>{today_str}</lastmod></sitemap>"
+            )
+        index_lines.append("</sitemapindex>")
+        results["sitemap.xml"] = "\n".join(index_lines).encode("utf-8")
 
     return results
 
@@ -318,12 +323,12 @@ def get_sitemap(filename: str) -> Optional[bytes]:
         rev_changed = _CACHE_KEY != cache_key and (now - _CACHE_BUILT_AT) >= _CACHE_MIN_REFRESH_SECONDS
         if not _CACHE or day_changed or rev_changed:
             built = build_sitemaps()
-            # Never poison the cache with an empty 0-URL sitemap while DB is still initializing
+            # Never serve or cache an empty 0-URL sitemap while DB is still initializing
             has_urls = any(
                 b"<loc>" in v for k, v in built.items() if k != "sitemap.xml"
             )
-            if has_urls or not _CACHE:
+            if has_urls:
                 _CACHE = built
-                _CACHE_KEY = cache_key if has_urls else None
-                _CACHE_BUILT_AT = now if has_urls else 0.0
+                _CACHE_KEY = cache_key
+                _CACHE_BUILT_AT = now
         return _CACHE.get(clean_name)

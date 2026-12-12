@@ -71,7 +71,10 @@ Allow: /
 Sitemap: https://sne.space/sitemap.xml
 Sitemap: https://sne.space/sitemap_current.xml
 Sitemap: https://sne.space/sitemap_stories.xml
-Sitemap: https://sne.space/sitemap_historical.xml
+Sitemap: https://sne.space/sitemap_modern_2.xml
+Sitemap: https://sne.space/sitemap_modern_1.xml
+Sitemap: https://sne.space/sitemap_historical_2.xml
+Sitemap: https://sne.space/sitemap_historical_1.xml
 
 # AI Agent & WebMCP Manifests (Pre-discovery & Link header endpoints)
 # Manifest: https://sne.space/.well-known/webmcp
