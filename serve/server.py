@@ -4898,6 +4898,11 @@ class Handler(SimpleHTTPRequestHandler):
             if f_mcp_man.is_file():
                 self._send(200, "application/json; charset=utf-8", f_mcp_man.read_bytes(), {"Cache-Control": "public, max-age=3600"})
                 return
+        if path in ("/.well-known/openapi.json", "/openapi.json"):
+            f_oapi = WWW / ".well-known/openapi.json"
+            if f_oapi.is_file():
+                self._send(200, "application/openapi+json; charset=utf-8", f_oapi.read_bytes(), {"Cache-Control": "public, max-age=3600"})
+                return
 
         # Master Frequently Asked Questions (FAQ) Hub: /faq, /faqs, /faq/
         if path in ("/faq", "/faqs", "/faq/"):
@@ -5636,11 +5641,12 @@ class Handler(SimpleHTTPRequestHandler):
                 '</mcp/manifest.json>; rel="mcp-manifest", '
                 '</.well-known/webmcp>; rel="webmcp-manifest", '
                 '</.well-known/mcp.json>; rel="mcp-manifest", '
+                '</.well-known/openapi.json>; rel="service-desc"; type="application/openapi+json", '
                 '</.well-known/ai-catalog.json>; rel="ai-catalog"; type="application/json", '
                 '</.well-known/ard.json>; rel="ard"; type="application/json", '
                 '</llms.txt>; rel="describedby"'
             )
-            if "text/html" in ctype or meta["clean_path"] in ("/", "/catalog", "/radar", "/faq") or "application/json" in ctype:
+            if "text/html" in ctype or meta["clean_path"] in ("/", "/catalog", "/radar", "/faq") or "application/json" in ctype or "+json" in ctype:
                 self.send_header("Link", link_header_val)
             for k, v in headers.items():
                 self.send_header(k, v)
