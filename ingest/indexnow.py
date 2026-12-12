@@ -225,13 +225,13 @@ def collect_priority_urls(limit: int = 500, *, include_stories: bool = True) -> 
                     SELECT name, phot, spec, type
                     FROM events
                     ORDER BY
-                      CASE WHEN date_sort >= '2026' THEN 3
+                      CASE WHEN sort_date >= '2026' THEN 3
                            WHEN spec > 0 AND phot >= 10 THEN 2
                            WHEN phot >= 10 OR (type != '' AND lower(type) NOT IN ('?', '—', 'unclassified', 'candidate')) THEN 1
                            ELSE 0 END DESC,
                       (CASE WHEN spec > 0 THEN 1 ELSE 0 END) DESC,
                       phot DESC,
-                      date_sort DESC
+                      sort_date DESC
                     LIMIT ?
                     """,
                     (max(1, int(limit)),),
