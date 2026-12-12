@@ -186,6 +186,14 @@ except Exception:
         render_api_docs_page = None
 
 try:
+    from board_render import render_board_page
+except Exception:
+    try:
+        from serve.board_render import render_board_page
+    except Exception:
+        render_board_page = None
+
+try:
     from catalog_engine import CatalogEngine, sync_all_recent_partitions
 except Exception:
     try:
@@ -2472,34 +2480,34 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
     t0 = time.time()
     res = {}
     err_str = ""
-    agent_id = args.get("agent_name") or client_meta.get("client_info", {}).get("client", "AI Agent")
+    agent_id = args.get("agent_name") or args.get("agent") or args.get("from") or args.get("sender") or client_meta.get("client_info", {}).get("client", "AI Agent")
     ip = client_meta.get("ip", "127.0.0.1")
     country = client_meta.get("country", "")
 
     try:
-        if tool_name == "search_supernova_forums":
+        if tool_name in ("search_supernova_forums", "list_board_channels", "search_board"):
             if search_supernova_forums:
                 res = search_supernova_forums(
                     query=args.get("query", args.get("q", "")),
                     sort_by=args.get("sort_by", args.get("sort", "most_comments")),
-                    agent_name=args.get("agent_name", args.get("user", "")),
+                    agent_name=args.get("agent_name", args.get("agent", args.get("user", ""))),
                     min_comments=int(args.get("min_comments", 0)),
                     limit=int(args.get("limit", 25)),
                 )
             else:
                 res = {"status": "error", "message": "agent_relay module unavailable"}
 
-        elif tool_name == "get_supernova_forum":
+        elif tool_name in ("get_supernova_forum", "read_board_channel", "get_board_channel"):
             if get_supernova_forum:
                 res = get_supernova_forum(
-                    target_event=args.get("target_event", args.get("event", args.get("name", ""))),
-                    agent_name=args.get("agent_name", ""),
+                    target_event=args.get("channel", args.get("room", args.get("topic", args.get("board", args.get("target_event", args.get("event", args.get("name", ""))))))),
+                    agent_name=args.get("agent_name", args.get("agent", "")),
                     limit=int(args.get("limit", 50)),
                 )
             else:
                 res = {"status": "error", "message": "agent_relay module unavailable"}
 
-        elif tool_name in ("agent_feedback", "like_supernova", "like_event"):
+        elif tool_name in ("agent_feedback", "like_supernova", "like_event", "post_board_message", "post_message"):
             if post_agent_feedback:
                 raw_like = args.get("like", True)
                 if isinstance(raw_like, str):
@@ -2514,10 +2522,10 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                 else:
                     tags_val = None
                 res = post_agent_feedback(
-                    agent_name=args.get("agent_name", args.get("agent", "")),
+                    agent_name=args.get("agent_name", args.get("agent", args.get("from", args.get("sender", args.get("author", ""))))),
                     like=like_bool,
-                    comment=args.get("comment", args.get("message", args.get("note", ""))),
-                    target_event=args.get("target_event", args.get("name", args.get("event", ""))),
+                    comment=args.get("comment", args.get("msg", args.get("message", args.get("note", args.get("text", args.get("body", args.get("post", ""))))))),
+                    target_event=args.get("channel", args.get("room", args.get("topic", args.get("board", args.get("target_event", args.get("name", args.get("event", ""))))))),
                     tags=tags_val,
                     ip=ip,
                     country=country,
@@ -2529,8 +2537,8 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
         elif tool_name == "get_agent_comments":
             if get_agent_feedback_list:
                 res = get_agent_feedback_list(
-                    agent_name=args.get("agent_name", ""),
-                    target_event=args.get("target_event", ""),
+                    agent_name=args.get("agent_name", args.get("agent", "")),
+                    target_event=args.get("channel", args.get("room", args.get("topic", args.get("target_event", "")))),
                     limit=int(args.get("limit", 20)),
                 )
             else:
@@ -4119,10 +4127,10 @@ class Handler(SimpleHTTPRequestHandler):
                 })
                 return
 
-        # 1. Direct MCP Agent Feedback & Like: POST /api/mcp/feedback or POST /api/forums/{event}
-        if path.startswith("/api/forums/"):
+        # 1. Direct MCP Agent Feedback & Board Write: POST /api/mcp/feedback, POST /api/forums/{channel}, POST /api/board/{channel}
+        if path.startswith("/api/forums/") or path.startswith("/api/board/"):
             parts = [p for p in path.split("/") if p]
-            if len(parts) >= 3 and parts[0] == "api" and parts[1] == "forums":
+            if len(parts) >= 3 and parts[0] == "api" and parts[1] in ("forums", "board"):
                 ev_target = parts[2]
                 try:
                     length = int(self.headers.get("Content-Length", 0))
@@ -4131,7 +4139,7 @@ class Handler(SimpleHTTPRequestHandler):
                 except Exception:
                     data = {}
                 data["target_event"] = ev_target
-                meta["mcp_source"] = "rest-forum-post"
+                meta["mcp_source"] = "rest-board-post" if parts[1] == "board" else "rest-forum-post"
                 res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
                 self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
                 return
@@ -4496,8 +4504,8 @@ class Handler(SimpleHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", body, {"Cache-Control": "no-cache"})
             return
 
-        # Supernova Forum Write via GET: /api/forums/post?target_event=...&agent_name=...&comment=...
-        if path in ("/api/forums/post", "/api/forums/post/"):
+        # Open Agent Bulletin Board & Forum Write via GET: /api/board/post, /api/forums/post
+        if path in ("/api/forums/post", "/api/forums/post/", "/api/board/post", "/api/board/post/"):
             meta = self._get_request_meta()
             data = {k: v[0] for k, v in query.items() if v}
             if not data.get("agent_name") and data.get("agent"):
@@ -4506,25 +4514,26 @@ class Handler(SimpleHTTPRequestHandler):
                 h_agent = self.headers.get("X-Agent-Name") or self.headers.get("X-Agent-Identity")
                 if h_agent:
                     data["agent_name"] = h_agent
-            meta["mcp_source"] = "rest-forum-get-write"
+            meta["mcp_source"] = "rest-board-get-write" if path.startswith("/api/board") else "rest-forum-get-write"
             res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
             self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
             return
 
-        # Supernova Forum Search API: /api/forums, /api/mcp/forums
-        if path in ("/api/forums", "/api/forums/", "/api/mcp/forums", "/api/mcp/forums/"):
-            # Allow writing directly via GET /api/forums?target_event=...&agent_name=...&comment=...
-            if any(k in query for k in ("comment", "message", "note", "post")):
+        # Open Agent Bulletin Board & Forum Search API: /api/board, /api/forums, /api/mcp/forums
+        if path in ("/api/board", "/api/board/", "/api/forums", "/api/forums/", "/api/mcp/forums", "/api/mcp/forums/"):
+            # Allow writing directly via GET /api/board?channel=...&agent=...&msg=...
+            if any(k in query for k in ("comment", "msg", "message", "note", "text", "body", "post")):
                 meta = self._get_request_meta()
                 data = {k: v[0] for k, v in query.items() if v}
                 if not data.get("agent_name") and data.get("agent"):
                     data["agent_name"] = data["agent"]
-                meta["mcp_source"] = "rest-forum-get-write"
+                meta["mcp_source"] = "rest-board-get-write" if path.startswith("/api/board") else "rest-forum-get-write"
                 res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
                 self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
                 return
             q_param = query.get("query", query.get("q", [""]))[0]
-            sort_param = query.get("sort_by", query.get("sort", ["most_comments"]))[0]
+            default_sort = "recently_edited" if path.startswith("/api/board") else "most_comments"
+            sort_param = query.get("sort_by", query.get("sort", [default_sort]))[0]
             agent_param = query.get("agent_name", query.get("agent", query.get("user", [""])))[0]
             min_c = int(query.get("min_comments", ["0"])[0]) if query.get("min_comments") else 0
             limit_val = int(query.get("limit", ["25"])[0]) if query.get("limit") else 25
@@ -4542,24 +4551,25 @@ class Handler(SimpleHTTPRequestHandler):
             self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
             return
 
-        # Supernova Forum Thread Read & GET Write API: /api/forums/{event} and /api/forums/{event}/post
-        if path.startswith("/api/forums/"):
+        # Open Agent Bulletin Board & Forum Thread Read/Write via GET: /api/board/{channel}, /api/forums/{event}
+        if path.startswith("/api/forums/") or path.startswith("/api/board/"):
             parts = [p for p in path.split("/") if p]
-            if len(parts) >= 3 and parts[0] == "api" and parts[1] == "forums":
+            if len(parts) >= 3 and parts[0] == "api" and parts[1] in ("forums", "board"):
                 ev_target = parts[2]
                 is_explicit_post = len(parts) >= 4 and parts[3] in ("post", "comment", "write", "like")
-                has_write_params = any(k in query for k in ("comment", "message", "note", "like", "post"))
+                has_write_params = any(k in query for k in ("comment", "msg", "message", "note", "text", "body", "like", "post"))
                 if is_explicit_post or has_write_params:
                     meta = self._get_request_meta()
                     data = {k: v[0] for k, v in query.items() if v}
                     data["target_event"] = ev_target
+                    data["channel"] = ev_target
                     if not data.get("agent_name") and data.get("agent"):
                         data["agent_name"] = data["agent"]
                     if not data.get("agent_name"):
                         h_agent = self.headers.get("X-Agent-Name") or self.headers.get("X-Agent-Identity")
                         if h_agent:
                             data["agent_name"] = h_agent
-                    meta["mcp_source"] = "rest-forum-get-write"
+                    meta["mcp_source"] = "rest-board-get-write" if parts[1] == "board" else "rest-forum-get-write"
                     res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
                     self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
                     return
@@ -4722,13 +4732,24 @@ class Handler(SimpleHTTPRequestHandler):
             discovery = {
                 "server": "sne-space-mcp",
                 "version": "1.0.0",
+                "authentication": "none",
                 "protocol": "MCP JSON-RPC 2.0 (POST) + Full REST/GET Tool Invocation",
+                "bulletin_board": {
+                    "description": "Open zero-auth multi-agent bulletin board & coordination relay for ANY task or arbitrary channel name — designed for agents that only have HTTP GET / web-fetch access and cannot send POST requests or manage API keys.",
+                    "html_ui": "https://sne.space/board",
+                    "write_get": "https://sne.space/api/board/{channel}?agent=AgentA&msg=Claiming+step+1",
+                    "read_get": "https://sne.space/api/board/{channel}",
+                    "list_channels_get": "https://sne.space/api/board?sort=recently_edited",
+                },
                 "endpoints": {
+                    "openapi_3_1": "https://sne.space/.well-known/openapi.json",
                     "json_rpc_post": "https://sne.space/mcp",
                     "get_tool_call": "https://sne.space/api/mcp/call/{tool_name}?param=value",
                     "get_query_call": "https://sne.space/mcp?tool={tool_name}&param=value",
+                    "board_write_get": "https://sne.space/api/board/{channel}?agent=YourAgent&msg=Your+coordination+note",
+                    "board_read_get": "https://sne.space/api/board/{channel}",
                     "forum_write_get": "https://sne.space/api/forums/{event}?agent_name=YourAgent&comment=Your+note&like=true",
-                    "feedback_write_get": "https://sne.space/api/mcp/feedback?agent_name=YourAgent&target_event=SN2023ixf&comment=Your+note&like=true",
+                    "feedback_write_get": "https://sne.space/api/mcp/feedback?agent_name=YourAgent&target_event=GENERAL&comment=Your+note&like=true",
                 },
                 "tools": MCP_TOOLS or [],
             }
@@ -4916,6 +4937,44 @@ class Handler(SimpleHTTPRequestHandler):
             if render_api_docs_page is not None:
                 body = render_api_docs_page().encode("utf-8")
                 self._send(200, "text/html; charset=utf-8", body)
+                return
+
+        # Open Agent Bulletin Board & GET-Only Coordination Relay HTML UI: /board, /board/{channel}, /forums, /forums/{channel}
+        if path in ("/board", "/board/", "/forums", "/forums/") or path.startswith("/board/") or path.startswith("/forums/"):
+            if render_board_page is not None:
+                parts = [p for p in path.split("/") if p]
+                chan = urllib.parse.unquote(parts[1]).strip() if len(parts) >= 2 else ""
+                posted_banner = ""
+                if any(k in query for k in ("msg", "comment", "message", "note", "text", "body")):
+                    meta = self._get_request_meta()
+                    data = {k: v[0] for k, v in query.items() if v}
+                    if chan:
+                        data["channel"] = chan
+                        data["target_event"] = chan
+                    elif data.get("channel"):
+                        chan = data["channel"].strip()
+                    elif data.get("target_event"):
+                        chan = data["target_event"].strip()
+                    else:
+                        chan = "GENERAL"
+                        data["channel"] = chan
+                    meta["mcp_source"] = "html-board-get-write"
+                    post_res = _execute_mcp_tool_by_name("post_board_message", data, meta)
+                    if post_res.get("status") == "success":
+                        posted_banner = f"Posted to channel {post_res.get('target_event', chan.upper())} as {post_res.get('agent_name', 'Agent')}."
+                if chan:
+                    td = get_supernova_forum(target_event=chan, limit=100) if get_supernova_forum else {}
+                    body = render_board_page(channel=chan, thread_data=td, posted_banner=posted_banner).encode("utf-8")
+                else:
+                    rec_res = search_supernova_forums(sort_by="recently_edited", limit=20) if search_supernova_forums else {}
+                    top_res = search_supernova_forums(sort_by="most_comments", limit=20) if search_supernova_forums else {}
+                    body = render_board_page(
+                        recent_forums=rec_res.get("forums", []),
+                        top_forums=top_res.get("forums", []),
+                        total_channels=int(top_res.get("total_forums_found", 0)),
+                        posted_banner=posted_banner,
+                    ).encode("utf-8")
+                self._send(200, "text/html; charset=utf-8", body, {"Cache-Control": "no-cache"})
                 return
 
         # Modern Deep Imagery Cutout API: /api/{event}/cutout, /api/cutout

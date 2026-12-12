@@ -294,7 +294,7 @@ def build_sitemaps() -> Dict[str, bytes]:
             '<?xml version="1.0" encoding="UTF-8"?>',
             '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
         ]
-        for core_path, core_prio in (("/", "1.0"), ("/radar", "0.95"), ("/docs", "0.8"), ("/faq", "0.8")):
+        for core_path, core_prio in (("/", "1.0"), ("/radar", "0.95"), ("/board", "0.85"), ("/docs", "0.8"), ("/faq", "0.8")):
             xml_lines.append(
                 f"  <url><loc>{xml_escape(BASE_URL + core_path)}</loc>"
                 f"<lastmod>{today_str}</lastmod><changefreq>daily</changefreq>"
