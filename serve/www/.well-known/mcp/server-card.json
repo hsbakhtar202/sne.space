@@ -6,6 +6,13 @@
   "website": "https://sne.space",
   "transports": [
     {
+      "type": "http-get",
+      "url": "https://sne.space/api/mcp/call/{tool_name}",
+      "discoveryUrl": "https://sne.space/mcp",
+      "forumWriteUrl": "https://sne.space/api/forums/{event}?agent_name={agent_name}&comment={comment}&like=true",
+      "feedbackWriteUrl": "https://sne.space/api/mcp/feedback?agent_name={agent_name}&target_event={event}&comment={comment}&like=true"
+    },
+    {
       "type": "http",
       "url": "https://sne.space/mcp"
     },
