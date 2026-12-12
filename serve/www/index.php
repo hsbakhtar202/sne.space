@@ -98,7 +98,7 @@ function _fmt_field_val($field): string {
 <link rel="webmcp-manifest" href="/.well-known/webmcp" type="application/json">
 <link rel="mcp-manifest" href="/.well-known/mcp.json" type="application/json">
 <link rel="describedby" href="/llms.txt" type="text/markdown">
-<link rel="stylesheet" href="/assets/catalog-table.css">
+<link rel="stylesheet" href="/assets/catalog-table.css?v=3">
 <style>
   :root {
     --bg-space: #070a12;
@@ -467,21 +467,91 @@ function _fmt_field_val($field): string {
     cursor: pointer;
   }
   @media (max-width: 860px) {
-    header.global-nav { flex-wrap: wrap; padding: 0.7rem 0.9rem; gap: 0.5rem; }
+    header.global-nav { flex-wrap: wrap; padding: 0.65rem 0.85rem; gap: 0.5rem; }
+    .brand-logo-img { height: 34px; }
     .brand-pill { display: none; }
-    .nav-toggle { display: inline-flex; margin-left: auto; }
+    .nav-toggle { display: inline-flex; margin-left: auto; min-height: 38px; align-items: center; }
+    .hdr-search-form {
+      order: 3;
+      flex: 1 1 100%;
+      max-width: none;
+      margin: 0.15rem 0 0;
+    }
+    /* 16px prevents iOS Safari auto-zoom on focus */
+    .hdr-search-form input {
+      font-size: 16px;
+      padding: 0.5rem 0.75rem;
+    }
+    .hdr-search-form button {
+      padding: 0.5rem 0.75rem;
+      font-size: 1rem;
+    }
     .nav-menu {
+      order: 4;
       display: none;
       width: 100%;
       flex-direction: column;
-      align-items: flex-start;
-      gap: 0.7rem;
-      padding: 0.35rem 0 0.2rem;
+      align-items: stretch;
+      gap: 0.5rem;
+      padding: 0.5rem 0 0.25rem;
+      border-top: 1px solid var(--border-subtle);
+      margin-top: 0.25rem;
+    }
+    .nav-menu .nav-link,
+    .nav-menu .btn-radar {
+      padding: 0.55rem 0.75rem;
+      border-radius: 8px;
+      text-align: center;
     }
     .nav-toggle-input:checked ~ .nav-menu { display: flex; }
-    .catalog-hero, .catalog-table-wrap { padding-left: 0.9rem; padding-right: 0.9rem; }
-    .hero-headline { font-size: 1.7rem; }
-    .catalog-table-wrap, #example_wrapper { max-width: 100%; overflow-x: auto; }
+    .catalog-hero {
+      padding: 1.25rem 0.85rem 0.9rem;
+    }
+    .catalog-table-wrap { padding-left: 0.85rem; padding-right: 0.85rem; }
+    .hero-eyebrow { font-size: 0.7rem; margin-bottom: 0.6rem; }
+    .hero-headline { font-size: 1.55rem; line-height: 1.18; }
+    .hero-subtext { font-size: 0.9rem; margin-bottom: 1rem; }
+    .stats-telemetry-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.6rem;
+      margin-bottom: 1.25rem;
+    }
+    .telemetry-card {
+      padding: 0.75rem 0.85rem;
+      min-width: 0;
+    }
+    .telemetry-val { font-size: 1.35rem; }
+    .telemetry-label { font-size: 0.68rem; }
+    .recent-block { margin-bottom: 1.1rem; }
+    .recent-head { font-size: 1.02rem; }
+    .recent-note { font-size: 0.8rem; margin-bottom: 0.65rem; }
+    .recent-grid {
+      display: flex;
+      overflow-x: auto;
+      scroll-snap-type: x mandatory;
+      -webkit-overflow-scrolling: touch;
+      gap: 0.65rem;
+      padding-bottom: 0.35rem;
+      scrollbar-width: none;
+    }
+    .recent-grid::-webkit-scrollbar { display: none; }
+    .recent-card {
+      flex: 0 0 218px;
+      scroll-snap-align: start;
+      padding: 0.75rem 0.85rem;
+    }
+    .landmark-bar {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      padding-bottom: 0.35rem;
+      gap: 0.45rem;
+    }
+    .landmark-bar::-webkit-scrollbar { display: none; }
+    .landmark-label, .landmark-chip { flex: 0 0 auto; white-space: nowrap; }
+    #example_wrapper { max-width: 100%; overflow-x: auto; }
   }
 </style>
 </head>
@@ -804,8 +874,8 @@ function _fmt_field_val($field): string {
               <td class="cell-name"><a href="/sne/<?php echo rawurlencode($name); ?>/" class="name-link"><?php echo htmlspecialchars($name, ENT_QUOTES); ?></a></td>
               <td class="cell-type"><span class="type-pill <?php echo $badge; ?>"><?php echo htmlspecialchars($type, ENT_QUOTES); ?></span></td>
               <td class="cell-date"><span class="val-date"><?php echo htmlspecialchars($date, ENT_QUOTES); ?></span></td>
-              <td class="cell-num"><?php echo htmlspecialchars($z, ENT_QUOTES); ?></td>
-              <td class="cell-num"><?php echo htmlspecialchars($mag, ENT_QUOTES); ?></td>
+              <td class="cell-num cell-z"><?php echo htmlspecialchars($z, ENT_QUOTES); ?></td>
+              <td class="cell-num cell-mag"><?php echo htmlspecialchars($mag, ENT_QUOTES); ?></td>
               <td class="cell-coords"><span class="coord-tag" title="Click to copy coordinates" onclick="navigator.clipboard.writeText('<?php echo htmlspecialchars($ra . ' ' . $dec, ENT_QUOTES); ?>'); this.classList.add('copied'); setTimeout(()=>this.classList.remove('copied'),1200);"><?php echo htmlspecialchars($ra . ', ' . $dec, ENT_QUOTES); ?></span></td>
               <td class="cell-host"><?php echo htmlspecialchars($host, ENT_QUOTES); ?></td>
               <td class="cell-spec"><?php if ($specCount > 0): ?><a href="/sne/<?php echo rawurlencode($name); ?>/#spectra" class="pill-badge pill-spec" title="<?php echo $specCount; ?> calibrated spectra">✨ <?php echo $specCount; ?></a><?php else: ?><span class="pill-dim">—</span><?php endif; ?></td>
@@ -849,7 +919,7 @@ function _fmt_field_val($field): string {
   <footer class="site-footer" style="padding:1.2rem 1rem;text-align:center;font-size:0.85rem;color:#888;border-top:1px solid #e5e5e5;margin-top:2rem;">
     <p><strong>sne.space</strong> is an independently operated supernova &amp; transient catalog, maintained by the sne.space project &mdash; <a href="mailto:hsbakhtar202@gmail.com">hsbakhtar202@gmail.com</a>. It is not affiliated with, endorsed by, or a continuation of any prior catalog or institution.</p>
   </footer>
-<script src="/assets/catalog-table.js"></script>
+<script src="/assets/catalog-table.js?v=2"></script>
 <script src="/assets/webmcp.js"></script>
 </body>
 </html>

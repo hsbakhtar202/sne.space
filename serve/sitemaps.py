@@ -15,6 +15,7 @@ import time
 import urllib.parse
 from pathlib import Path
 from typing import Dict, List, Optional
+from xml.sax.saxutils import escape as xml_escape
 
 logger = logging.getLogger(__name__)
 
@@ -198,13 +199,15 @@ def build_sitemaps() -> Dict[str, bytes]:
     today_str = datetime.date.today().isoformat()
     events = _get_catalog_events()
 
-    # Buckets:
-    # 1. historical_1: < 2015 (~27k)
-    # 2. historical_2: 2015-2019 (~27k)
-    # 3. modern_1: 2020-2022 (~28k)
-    # 4. modern_2: 2023-2024 (~24k)
-    # 5. current: 2025-2029+ (~3k, daily updates)
-    # 6. stories: high-value consumer dossiers (Tier 1 & Tier 2)
+    # Buckets (all safely under Google's 50,000 URL / 50MB per-sitemap hard limits):
+    # 1. historical_1: < 2015 (~28k)
+    # 2. historical_2: 2015-2019 (~28k)
+    # 3. modern_1: 2020-2021 (~30k)
+    # 4. modern_2: 2022-2024 (~22k)
+    # 5. current: 2025-2029+ (~3k, daily updates + core pages)
+    # 6. stories: high-value consumer dossiers (capped at 45k)
+
+    MAX_URLS_PER_SHARD = 45000
 
     buckets: Dict[str, List[str]] = {
         "historical_1": [],
@@ -221,20 +224,29 @@ def build_sitemaps() -> Dict[str, bytes]:
             name = name[0].get("value") if isinstance(name[0], dict) else str(name[0])
         if not name:
             continue
+        raw_name = str(name).strip()
+        # Skip malformed legacy HTML anchor names (e.g. '<a id="ASASSN-15og">...</a>')
+        if not raw_name or "<" in raw_name or ">" in raw_name or "\n" in raw_name or "\r" in raw_name:
+            continue
 
-        safe_name = urllib.parse.quote(str(name))
+        safe_name = urllib.parse.quote(raw_name, safe="")
         year = _extract_year(ev)
 
         if year < 2015:
-            buckets["historical_1"].append(safe_name)
+            if len(buckets["historical_1"]) < MAX_URLS_PER_SHARD:
+                buckets["historical_1"].append(safe_name)
         elif year <= 2019:
-            buckets["historical_2"].append(safe_name)
-        elif year <= 2022:
-            buckets["modern_1"].append(safe_name)
+            if len(buckets["historical_2"]) < MAX_URLS_PER_SHARD:
+                buckets["historical_2"].append(safe_name)
+        elif year <= 2021:
+            if len(buckets["modern_1"]) < MAX_URLS_PER_SHARD:
+                buckets["modern_1"].append(safe_name)
         elif year <= 2024:
-            buckets["modern_2"].append(safe_name)
+            if len(buckets["modern_2"]) < MAX_URLS_PER_SHARD:
+                buckets["modern_2"].append(safe_name)
         else:
-            buckets["current"].append(safe_name)
+            if len(buckets["current"]) < MAX_URLS_PER_SHARD - 10:
+                buckets["current"].append(safe_name)
 
         # High-interest transients get Story Mode indexing
         photo_count = 0
@@ -249,7 +261,7 @@ def build_sitemaps() -> Dict[str, bytes]:
 
         if year >= 2020 or photo_count >= 10 or (c_type and c_type != "?"):
             # Sample stories to keep stories sitemap lean and top-tier
-            if len(buckets["stories"]) < 45000:
+            if len(buckets["stories"]) < MAX_URLS_PER_SHARD:
                 buckets["stories"].append(safe_name)
 
     results: Dict[str, bytes] = {}
@@ -268,8 +280,16 @@ def build_sitemaps() -> Dict[str, bytes]:
         freq = "daily" if is_current else "monthly"
         prio = "0.9" if is_current else ("0.8" if is_story else "0.6")
 
+        if is_current:
+            for core_path, core_prio in (("/", "1.0"), ("/radar", "0.95"), ("/docs", "0.8")):
+                xml_lines.append(
+                    f"  <url><loc>{xml_escape(BASE_URL + core_path)}</loc>"
+                    f"<lastmod>{today_str}</lastmod><changefreq>daily</changefreq>"
+                    f"<priority>{core_prio}</priority></url>"
+                )
+
         for n in names:
-            loc = f"{BASE_URL}/sne/{n}/story" if is_story else f"{BASE_URL}/sne/{n}/"
+            loc = xml_escape(f"{BASE_URL}/sne/{n}/story" if is_story else f"{BASE_URL}/sne/{n}/")
             xml_lines.append(
                 f"  <url><loc>{loc}</loc><changefreq>{freq}</changefreq><priority>{prio}</priority></url>"
             )

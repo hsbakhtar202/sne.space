@@ -297,8 +297,8 @@
         '  <td class="cell-name"><a href="/sne/' + encodeURIComponent(nm) + '/" class="name-link">' + escapeHtml(nm) + '</a></td>\n' +
         '  <td class="cell-type"><span class="type-pill ' + badge_class + '">' + escapeHtml(c_type) + '</span></td>\n' +
         '  <td class="cell-date"><span class="val-date">' + escapeHtml(disc_date) + '</span>' + age_badge + '</td>\n' +
-        '  <td class="cell-num">' + escapeHtml(z_str) + '</td>\n' +
-        '  <td class="cell-num">' + escapeHtml(mag_str) + '</td>\n' +
+        '  <td class="cell-num cell-z">' + escapeHtml(z_str) + '</td>\n' +
+        '  <td class="cell-num cell-mag">' + escapeHtml(mag_str) + '</td>\n' +
         '  <td class="cell-coords"><span class="coord-tag" title="Click to copy coordinates" onclick="navigator.clipboard.writeText(\'' + ra + ' ' + dec + '\'); this.classList.add(\'copied\'); setTimeout(()=>this.classList.remove(\'copied\'),1200);">' + escapeHtml(ra) + ', ' + escapeHtml(dec) + '</span></td>\n' +
         '  <td class="cell-host">' + escapeHtml(host) + '</td>\n' +
         '  <td class="cell-spec">' + spec_html + '</td>\n' +

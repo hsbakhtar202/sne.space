@@ -796,22 +796,22 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
 
         rows_html.append(f"""
         <tr>
-          <td>
+          <td class="radar-cell-target">
             <a href="/sne/{t_name}/" class="target-link"><strong>{t_name}</strong></a>
             <div style="font-size:0.75rem;color:var(--text-muted)">Discovered {t['discoverdate']}</div>
           </td>
-          <td>{type_badge}</td>
-          <td>
+          <td class="radar-cell-type">{type_badge}</td>
+          <td class="radar-cell-mag">
             <strong>{t['latest_mag']:.2f}</strong> <span style="font-size:0.75rem;color:var(--accent)">({t['band']})</span>
             <div style="margin-top:2px">{trend_badge}</div>
           </td>
-          <td style="font-family:monospace;font-size:0.8rem">{t['ra_str']}<br>{t['dec_str']}</td>
-          <td>
+          <td class="radar-cell-coords" style="font-family:monospace;font-size:0.8rem">{t['ra_str']} <br>{t['dec_str']}</td>
+          <td class="radar-cell-window">
             <div style="font-weight:700;color:{'#22c55e' if t['observable_hours'] >= 2.0 else '#f59e0b'}">{win_str}</div>
             <div style="font-size:0.75rem;color:var(--text-muted)">Min Airmass: {airmass_str}</div>
             {target_note}
           </td>
-          <td style="text-align:right">
+          <td class="radar-cell-actions" style="text-align:right">
             <a class="btn-sm" href="/sne/{t_name}/">Cockpit</a>
             <a class="btn-sm btn-outline" href="/sne/{t_name}/story">Story</a>
           </td>
@@ -869,6 +869,11 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
       --accent: #38bdf8;
       --tag-green: #22c55e;
       --tag-orange: #f97316;
+    }}
+    *, *::before, *::after {{ box-sizing: border-box; }}
+    html, body {{
+      max-width: 100%;
+      overflow-x: hidden;
     }}
     body {{
       margin: 0;
@@ -997,6 +1002,192 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
       background: transparent;
       color: var(--text);
       border: 1px solid var(--border);
+    }}
+    .radar-export-btns {{
+      display: flex;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }}
+    .radar-site-picker {{
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }}
+    @media (max-width: 768px) {{
+      header.cockpit-hdr {{
+        padding: 0.65rem 0.85rem;
+        gap: 0.55rem;
+      }}
+      header.cockpit-hdr .hdr-search-form {{
+        order: 3;
+        width: 100%;
+        flex: 1 1 100%;
+      }}
+      header.cockpit-hdr .hdr-search-form input {{
+        width: 100% !important;
+        flex: 1;
+        font-size: 16px !important;
+        padding: 0.35rem 0.25rem;
+      }}
+      .radar-feed-status {{
+        font-size: 0.74rem !important;
+      }}
+      .radar-container {{
+        margin: 1rem auto;
+        padding: 0 0.85rem 2.5rem;
+      }}
+      .radar-hero {{
+        gap: 0.85rem;
+        padding-bottom: 1rem;
+        margin-bottom: 1rem;
+      }}
+      .radar-title h1 {{
+        font-size: 1.45rem;
+        line-height: 1.2;
+      }}
+      .radar-title p {{
+        font-size: 0.88rem;
+      }}
+      .radar-export-btns {{
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.5rem;
+      }}
+      .radar-export-btns .btn-sm {{
+        margin-left: 0;
+        text-align: center;
+        padding: 0.5rem 0.6rem;
+        min-height: 38px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }}
+      .controls-bar {{
+        flex-direction: column;
+        align-items: stretch;
+        padding: 0.85rem;
+        gap: 0.85rem;
+        margin-bottom: 1rem;
+      }}
+      .radar-tabs {{
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.45rem;
+        margin-bottom: 0;
+      }}
+      .radar-tab {{
+        padding: 0.55rem 0.6rem;
+        font-size: 0.76rem;
+        line-height: 1.25;
+        text-align: center;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }}
+      .radar-site-picker {{
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0.35rem;
+      }}
+      .site-select {{
+        width: 100%;
+        font-size: 16px;
+        min-height: 42px;
+        padding: 0.45rem 0.7rem;
+      }}
+      /* Convert wide 6-column radar table into native iPhone cards */
+      table.radar-table {{
+        background: transparent;
+        border: none;
+        border-radius: 0;
+        overflow: visible;
+      }}
+      table.radar-table,
+      table.radar-table tbody {{
+        display: block;
+        width: 100%;
+      }}
+      table.radar-table thead {{
+        display: none;
+      }}
+      table.radar-table tbody tr {{
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+          "target type"
+          "mag window"
+          "coords coords"
+          "actions actions";
+        gap: 0.5rem 0.65rem;
+        align-items: start;
+        background: var(--card-bg);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 0.9rem;
+        margin-bottom: 0.75rem;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+      }}
+      table.radar-table tbody tr:has(td[colspan]) {{
+        display: block;
+        text-align: center;
+      }}
+      table.radar-table tbody td {{
+        display: block;
+        padding: 0;
+        border: none;
+        min-width: 0;
+      }}
+      table.radar-table tbody td.radar-cell-target {{
+        grid-area: target;
+      }}
+      table.radar-table tbody td.radar-cell-type {{
+        grid-area: type;
+        justify-self: end;
+      }}
+      table.radar-table tbody td.radar-cell-mag {{
+        grid-area: mag;
+      }}
+      table.radar-table tbody td.radar-cell-window {{
+        grid-area: window;
+        text-align: right;
+      }}
+      table.radar-table tbody td.radar-cell-coords {{
+        grid-area: coords;
+        font-size: 0.76rem !important;
+        color: var(--text-muted);
+        background: rgba(7, 10, 18, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.05);
+        border-radius: 6px;
+        padding: 0.35rem 0.55rem;
+      }}
+      table.radar-table tbody td.radar-cell-coords br {{
+        display: none;
+      }}
+      table.radar-table tbody td.radar-cell-coords::before {{
+        content: "J2000: ";
+        color: #64748b;
+      }}
+      table.radar-table tbody td.radar-cell-actions {{
+        grid-area: actions;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.5rem;
+        text-align: center !important;
+        padding-top: 0.5rem;
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+      }}
+      table.radar-table tbody td.radar-cell-actions .btn-sm {{
+        margin-left: 0;
+        padding: 0.52rem 0.75rem;
+        min-height: 38px;
+        font-size: 0.82rem;
+        border-radius: 8px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }}
     }}
   </style>
 </head>
@@ -1161,7 +1352,7 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
       <input type="number" step="any" name="z" toolparamtitle="z" tool-param-title="z" toolparamdescription="Spectroscopic redshift z" tool-param-description="Spectroscopic redshift z" required>
       <button type="submit">Calculate Cosmology</button>
     </form>
-    <div style="font-size:0.85rem;color:var(--text-muted)">
+    <div class="radar-feed-status" style="font-size:0.85rem;color:var(--text-muted)">
       Live Alert Feeds: <span style="color:#22c55e">● TNS / ZTF / ATLAS Online</span>
     </div>
   </header>
@@ -1172,7 +1363,7 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
         <h1>Observers Radar &amp; Target Feed</h1>
         <p>Live transient tracking for active supernovae, rising light curves, and unclassified targets observable tonight.</p>
       </div>
-      <div>
+      <div class="radar-export-btns">
         <a href="/api/radar.json?obs={obs_key}" class="btn-sm btn-outline" download="radar_targets.json">📥 Export JSON</a>
         <a href="/api/radar.json?format=csv&obs={obs_key}" class="btn-sm btn-outline" download="radar_targets.csv">📊 Export CSV</a>
       </div>
@@ -1191,8 +1382,8 @@ def render_radar_page(obs_key: str = "keck", filter_mode: str = "active") -> str
         <a class="radar-tab {'active' if filter_mode == 'bright' else ''}" href="?filter=bright&obs={obs_key}">🌟 Bright Transients (m&lt;18.5) ({count_bright})</a>
         <a class="radar-tab {'active' if filter_mode == 'all' else ''}" href="?filter=all&obs={obs_key}">🔭 All Observable Tonight ({count_all})</a>
       </div>
-      <div>
-        <label style="font-size:0.85rem;color:var(--text-muted);margin-right:0.5rem">Observatory Site:</label>
+      <div class="radar-site-picker">
+        <label style="font-size:0.85rem;color:var(--text-muted)">Observatory Site:</label>
         <select class="site-select" onchange="window.location.search = '?filter={filter_mode}&obs=' + this.value">
           {site_options_html}
         </select>

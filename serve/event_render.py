@@ -2401,12 +2401,14 @@ def render_pro_cockpit(
     @media (max-width: 860px) {{
       header.cockpit-hdr {{ padding: 0.65rem 0.85rem; gap: 0.45rem; }}
       .brand-badge {{ display: none; }}
-      .nav-toggle {{ display: inline-flex; }}
+      .nav-toggle {{ display: inline-flex; min-height: 38px; align-items: center; }}
       .hdr-search-form {{ order: 5; flex: 1 1 100%; max-width: none; margin: 0.4rem 0 0; }}
+      .hdr-search-form input, select {{ font-size: 16px; }}
       .hdr-nav-links, .view-switcher {{ display: none; flex: 1 1 100%; margin: 0.45rem 0 0; }}
       .nav-toggle-input:checked ~ .hdr-nav-links,
       .nav-toggle-input:checked ~ .view-switcher {{ display: flex; }}
       .main-grid {{ padding: 0.85rem; grid-template-columns: 1fr; }}
+      .main-grid > *, .panel {{ min-width: 0; }}
       .hero-meta, .panel, img, canvas, svg, iframe {{ max-width: 100%; }}
       .hero-title {{ font-size: 1.6rem; overflow-wrap: anywhere; }}
     }}
@@ -5457,8 +5459,9 @@ def render_story_mode(
     }}
     @media (max-width: 860px) {{
       header.cockpit-hdr {{ padding: 0.65rem 0.85rem; gap: 0.45rem; }}
-      .nav-toggle {{ display: inline-flex; }}
+      .nav-toggle {{ display: inline-flex; min-height: 38px; align-items: center; }}
       .hdr-search-form {{ order: 5; flex: 1 1 100%; max-width: none; margin: 0.4rem 0 0; }}
+      .hdr-search-form input, select {{ font-size: 16px; }}
       .hdr-nav-links, .view-switcher {{ display: none; flex: 1 1 100%; margin: 0.45rem 0 0; }}
       .nav-toggle-input:checked ~ .hdr-nav-links,
       .nav-toggle-input:checked ~ .view-switcher {{ display: flex; }}
