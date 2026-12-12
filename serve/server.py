@@ -4922,7 +4922,7 @@ class Handler(SimpleHTTPRequestHandler):
                     body = f_ard.read_bytes()
                 self._send(200, "application/json; charset=utf-8", body, {"Cache-Control": "public, max-age=3600"})
                 return
-        if path in ("/.well-known/agent-card.json", "/.well-known/agent-card"):
+        if path in ("/.well-known/agent-card.json", "/.well-known/agent-card", "/.well-known/agent.json"):
             f_ac = WWW / ".well-known/agent-card.json"
             if f_ac.is_file():
                 self._send(200, "application/json; charset=utf-8", f_ac.read_bytes(), {"Cache-Control": "public, max-age=3600"})
