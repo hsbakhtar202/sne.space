@@ -1376,17 +1376,36 @@ def render_pro_cockpit(
     ebv_display = ebv
     ebv_raw = meta.get("ebv")
     if isinstance(ebv_raw, list) and ebv_raw and isinstance(ebv_raw[0], dict):
-        a_v_val = ebv_raw[0].get("a_v")
-        src_name = str(ebv_raw[0].get("source_name") or "")
-        derived = bool(ebv_raw[0].get("derived"))
+        ebv_entry = ebv_raw[0]
+        a_v_val = ebv_entry.get("a_v")
+        e_ebv = str(ebv_entry.get("e_value") or "").strip()
+        src_name = str(ebv_entry.get("source_name") or "")
+        if not src_name and ebv_entry.get("source"):
+            src_alias_id = str(ebv_entry.get("source")).split(",")[0].strip()
+            for s_obj in (meta.get("sources") or []):
+                if isinstance(s_obj, dict) and str(s_obj.get("alias") or "").strip() == src_alias_id:
+                    src_name = str(s_obj.get("name") or s_obj.get("reference") or "").strip()
+                    break
+        derived = bool(ebv_entry.get("derived"))
         if a_v_val:
             ebv_display = f"{ebv} (A<sub>V</sub> = {a_v_val:.2f} mag)"
+        elif e_ebv:
+            ebv_display = f"{ebv} (±{e_ebv} mag)"
         if derived:
             _src = src_name.replace("&", "&amp;") if src_name else "coordinate model"
-            ebv_display += (
-                f'<div style="font-size:0.72rem;color:var(--text-muted);margin-top:2px;">'
-                f"derived from galactic coordinates ({_src}), not a dust-map measurement</div>"
+            is_dust_map = bool(e_ebv) or any(
+                tok in src_name.lower() for tok in ("schlafly", "schlegel", "irsa", "sfd", "dust")
             )
+            if is_dust_map:
+                ebv_display += (
+                    f'<div style="font-size:0.72rem;color:var(--text-muted);margin-top:2px;">'
+                    f"NASA/IPAC IRSA dust map ({_src})</div>"
+                )
+            else:
+                ebv_display += (
+                    f'<div style="font-size:0.72rem;color:var(--text-muted);margin-top:2px;">'
+                    f"derived from galactic coordinates ({_src}), not a dust-map measurement</div>"
+                )
 
     maxabsmag_display = maxabsmag
     maxabs_raw = meta.get("maxabsmag")

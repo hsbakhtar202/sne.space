@@ -96,6 +96,15 @@ def _find_catalog_db() -> Path | None:
     env_runtime = (os.environ.get("SNE_RUNTIME_DIR") or "").strip()
     env_data = (os.environ.get("SNE_DATA_DIR") or "").strip()
     candidates: list[Path] = []
+    # 1. Primary production location: DATA_OUT/.index/catalog.db (matches serve/server.py)
+    if env_data:
+        candidates.append(Path(env_data).expanduser() / ".index" / "catalog.db")
+    elif _data_paths is not None:
+        try:
+            candidates.append(_data_paths.resolve_output_dir() / ".index" / "catalog.db")
+        except Exception:
+            pass
+    # 2. Runtime dir fallbacks
     if env_runtime:
         candidates.append(Path(env_runtime).expanduser() / "catalog.db")
     elif _data_paths is not None and not env_data:

@@ -130,6 +130,7 @@ class DurableEnrichmentQueue:
         self._started = False
         self._stop = False
         self._wake = threading.Condition(self._lock)
+        self._exec_tls = threading.local()
         # process-level counters (persisted counters live in the table)
         self.enqueued = 0
         self.deduped = 0
@@ -238,6 +239,7 @@ class DurableEnrichmentQueue:
                 return None
             is_aged = aged_row is not None and row[0] == aged_row[0]
             self._since_aged = 0 if is_aged else self._since_aged + 1
+            self._exec_tls.priority = bool(is_aged)
             name, lc, sp = row[0], bool(row[1]), bool(row[2])
             with self._conn:
                 self._conn.execute(
@@ -326,12 +328,17 @@ class DurableEnrichmentQueue:
     def _execute(self, name: str, lc: bool, sp: bool) -> bool:
         """Run one enrichment job. Isolated so tests can stub the network out.
 
-        Runs inside ``provider_quota.backfill_mode()`` so background queue workers
-        always yield to ``pull_recent()`` when discovery ingest holds priority.
+        Priority jobs (explicit user ``?enrich=1`` clicks or aged backlog) run
+        directly with ``force=True`` so they bypass stale empty caches and do
+        not stall behind discovery. Routine background jobs yield politely via
+        ``provider_quota.backfill_mode()``.
         """
         from ingest.manager import enrich_event
         from ingest import provider_quota
 
+        is_priority = bool(getattr(self._exec_tls, "priority", False))
+        if is_priority:
+            return bool(enrich_event(name, fetch_lightcurve=lc, fetch_spectra=sp, force=True))
         with provider_quota.backfill_mode():
             return bool(enrich_event(name, fetch_lightcurve=lc, fetch_spectra=sp, force=False))
 

@@ -60,6 +60,10 @@ def _read_events_from_catalog_db() -> List[Dict]:
     db_candidates: list[Path] = []
     if _data_paths is not None:
         try:
+            db_candidates.append(_data_paths.resolve_output_dir() / ".index" / "catalog.db")
+        except Exception:
+            pass
+        try:
             db_candidates.append(_data_paths.resolve_runtime_dir() / "catalog.db")
         except Exception:
             pass

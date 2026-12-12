@@ -49,7 +49,11 @@ def search_wiserep_spectra(
             is_fresh = (time.time() - cache_path.stat().st_mtime) <= max_cache_age
         if is_fresh:
             try:
-                return json.loads(cache_path.read_text(encoding="utf-8"))
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                # Never cache an empty WISeREP result forever: newly discovered
+                # transients often receive classification spectra 1-3 days later.
+                if cached or (time.time() - cache_path.stat().st_mtime) <= (max_cache_age if max_cache_age is not None else 3600):
+                    return cached
             except Exception as e:
                 logger.debug(f"Cache read error for WISeREP {clean_name}: {e}")
 

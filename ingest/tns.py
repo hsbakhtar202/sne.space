@@ -602,7 +602,7 @@ def build_event_dict(
     all_spectra: List[Dict[str, Any]] = []
 
     if enrich_tns_spectra:
-        tns_spec_rows = search_tns_spectra(name)
+        tns_spec_rows = search_tns_spectra(name, max_cache_age=3600)
         if tns_spec_rows:
             tns_spectra = convert_tns_to_astrocats_spectra(
                 tns_spec_rows, source_alias=tns_source_alias, max_spectra=5
@@ -612,7 +612,7 @@ def build_event_dict(
                     all_spectra.append(s)
 
     if enrich_wiserep:
-        wiserep_rows = search_wiserep_spectra(name)
+        wiserep_rows = search_wiserep_spectra(name, max_cache_age=3600)
         if wiserep_rows:
             wiserep_source_alias = str(source_counter)
             sources.append({
