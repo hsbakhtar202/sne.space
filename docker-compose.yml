@@ -28,6 +28,9 @@ services:
       # Rendered-HTML cache bound. 96 MB holds roughly 350 gzipped event pages.
       - SNE_PAGE_CACHE_MB=96
       - SNE_PAGE_CACHE_TTL=900
+      # Operator password for /logs, /api/stats, and /api/internal/*.
+      # Set SNE_HEALTH_AUTH in EasyPanel's Environment tab (never hardcode here).
+      - SNE_HEALTH_AUTH=${SNE_HEALTH_AUTH:-}
       # Cap simultaneous cold renders. A 38 MB event JSON peaks ~290 MB RSS, so
       # unbounded cold concurrency OOM-killed the container at 8 simultaneous large
       # renders (measured: 6 -> 1011 MB peak vs a 1200 MB limit). 4 leaves ~190 MB
