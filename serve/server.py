@@ -4410,6 +4410,11 @@ class Handler(SimpleHTTPRequestHandler):
                     "last_error": _TNS_LOOP_STATUS.get("last_error"),
                 },
             }
+            try:
+                from ingest.corpus_upgrade_feeder import get_feeder_status
+                payload["corpus_upgrade"] = get_feeder_status()
+            except Exception:
+                pass
             self._send(200, "application/json; charset=utf-8",
                        json.dumps(payload).encode("utf-8"), {"Cache-Control": "no-store"})
             return
@@ -6020,6 +6025,66 @@ def _aged_out_loop() -> None:
             print(f"[AgedOut] recovery pass failed: {exc}", flush=True)
 
 
+def _corpus_upgrade_loop() -> None:
+    """24/7 slow, self-throttling background feeder that enriches the entire corpus.
+
+    Walks epoch folders newest-first and gently feeds priority-ranked un-upgraded
+    supernovae into ``DurableEnrichmentQueue`` whenever queue depth is below
+    ``SNE_CORPUS_UPGRADE_WATERMARK`` (default 25), using ``priority=False`` so
+    user clicks and fresh discoveries are never delayed.
+    """
+    import time as _t
+
+    enabled = (os.environ.get("SNE_CORPUS_UPGRADE_ENABLED", "1")).strip().lower() not in {"0", "false", "no"}
+    if not enabled:
+        try:
+            from ingest import corpus_upgrade_feeder as _cuf
+            _cuf._LAST_STATUS["enabled"] = False
+            _cuf._LAST_STATUS["state"] = "disabled"
+        except Exception:
+            pass
+        return
+
+    try:
+        interval = max(30.0, float(os.environ.get("SNE_CORPUS_UPGRADE_INTERVAL", "180")))
+    except ValueError:
+        interval = 180.0
+    try:
+        batch_size = max(1, min(100, int(os.environ.get("SNE_CORPUS_UPGRADE_BATCH", "15"))))
+    except ValueError:
+        batch_size = 15
+    try:
+        watermark = max(5, int(os.environ.get("SNE_CORPUS_UPGRADE_WATERMARK", "25")))
+    except ValueError:
+        watermark = 25
+
+    # Warmup pause so initial boot + fast page-0 TNS pull complete cleanly first
+    _t.sleep(90.0)
+    while True:
+        try:
+            from ingest.corpus_upgrade_feeder import feed_next_batch
+
+            rep = feed_next_batch(
+                queue=_ENRICH_QUEUE,
+                batch_size=batch_size,
+                queue_watermark=watermark,
+            )
+            if rep.get("enqueued"):
+                print(
+                    f"[CorpusUpgrade] enqueued {rep['enqueued']} from {rep.get('epoch')} "
+                    f"(total={rep.get('total_enqueued')})",
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            try:
+                from ingest import corpus_upgrade_feeder as _cuf
+                _cuf._LAST_STATUS["last_error"] = str(exc)
+            except Exception:
+                pass
+            print(f"[CorpusUpgrade] feeder pass failed: {exc}", flush=True)
+        _t.sleep(interval)
+
+
 def _reconcile_loop() -> None:
     """Bounded recurring reconciliation: committed event JSON vs CatalogStore.
 
@@ -6260,6 +6325,7 @@ def main():
         except TypeError:
             _ENRICH_QUEUE.start()
         threading.Thread(target=_aged_out_loop, name="aged-out-recovery", daemon=True).start()
+        threading.Thread(target=_corpus_upgrade_loop, name="corpus-upgrade-feeder", daemon=True).start()
     else:
         print(f"[EnrichQueue] enrichment DISABLED (not ready): {_ENRICH_ERROR}", flush=True)
     threading.Thread(target=_recent_tns_loop, name="tns-recent", daemon=True).start()

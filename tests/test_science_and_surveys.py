@@ -319,3 +319,102 @@ def test_event_render_upgraded_spectra_explorer_and_mcp_registry(monkeypatch) ->
     assert "2024ApJ...970L..18Z" in html_out
     assert "A. Astronomer" in html_out
     assert "'UVW2': '#a855f7'" in html_out
+
+
+def test_corpus_upgrade_feeder_and_modern_staleness(monkeypatch, tmp_path: Path) -> None:
+    from ingest import corpus_upgrade_feeder as feeder
+    from ingest import manager
+
+    monkeypatch.delenv("ATLAS_API_TOKEN", raising=False)
+    monkeypatch.delenv("SNE_ATLAS_API_TOKEN", raising=False)
+    monkeypatch.delenv("LASAIR_API_TOKEN", raising=False)
+    monkeypatch.delenv("SNE_LASAIR_API_TOKEN", raising=False)
+
+    e2025 = tmp_path / "sne-2025-2029"
+    e2020 = tmp_path / "sne-2020-2024"
+    e2025.mkdir()
+    e2020.mkdir()
+
+    # Old historical event lacking modern photometry_ingest -> MUST be considered stale once!
+    legacy_path = e2020 / "SN2024old.json"
+    legacy_doc = {
+        "SN2024old": {
+            "name": "SN2024old",
+            "claimedtype": [{"value": "II"}],
+            "discoverdate": [{"value": "2024/04/11"}],
+            "lumdist": [{"value": "10.0"}],
+            "ebv": [{"value": "0.05"}],
+            "photometry": [
+                {"time": "60412.0", "band": "o", "magnitude": "15.0"},
+                {"time": "60413.0", "band": "o", "magnitude": "14.8"},
+            ],
+        }
+    }
+    legacy_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
+    stale, _ = manager.is_event_stale(legacy_doc, legacy_path)
+    assert stale is True
+
+    # Already upgraded historical event -> NOT stale!
+    done_path = e2025 / "SN2025done.json"
+    done_doc = {
+        "SN2025done": {
+            "name": "SN2025done",
+            "claimedtype": [{"value": "Ia"}],
+            "discoverdate": [{"value": "2025/01/01"}],
+            "lumdist": [{"value": "50.0"}],
+            "ebv": [{"value": "0.02"}],
+            "photometry": [
+                {"time": "60676.0", "band": "g", "magnitude": "16.0"},
+                {"time": "60677.0", "band": "g", "magnitude": "15.8"},
+            ],
+            "photometry_ingest": {"asassn": {"status": "ok"}, "swift_uvot": {"status": "empty"}},
+            "spectra": [{"time": "60677.0", "u_fluxes": "erg/s/cm^2/Angstrom", "data": [["5000", "1e-15"]]}],
+        }
+    }
+    done_path.write_text(json.dumps(done_doc), encoding="utf-8")
+    stale_done, _ = manager.is_event_stale(done_doc, done_path)
+    assert stale_done is False
+
+    # Un-upgraded 2025 event -> picked BEFORE 2020-2024 epoch!
+    (e2025 / "SN2025new.json").write_text(json.dumps({
+        "SN2025new": {
+            "name": "SN2025new",
+            "claimedtype": [{"value": "Ia"}],
+            "discoverdate": [{"value": "2025/02/01"}],
+            "photometry": [],
+        }
+    }), encoding="utf-8")
+
+    class _FakeQueue:
+        def __init__(self, queued: int = 0) -> None:
+            self.queued = queued
+            self.items: list[tuple[str, bool]] = []
+
+        def stats(self) -> dict:
+            return {"queued": self.queued}
+
+        def enqueue(self, name: str, fetch_lightcurve: bool = True, fetch_spectra: bool = True, priority: bool = False) -> bool:
+            self.items.append((name, priority))
+            return True
+
+    state_file = tmp_path / "state.json"
+
+    # Throttles cleanly when queue >= watermark
+    busy_q = _FakeQueue(queued=30)
+    r_busy = feeder.feed_next_batch(queue=busy_q, root=tmp_path, batch_size=5, queue_watermark=25, state_path=state_file)
+    assert r_busy["enqueued"] == 0 and r_busy.get("skipped") == "queue_busy"
+
+    # Pass 1 picks newest epoch (sne-2025-2029) -> SN2025new (skips SN2025done), priority=False
+    q = _FakeQueue(queued=0)
+    r1 = feeder.feed_next_batch(queue=q, root=tmp_path, batch_size=5, queue_watermark=25, state_path=state_file)
+    assert r1["names"] == ["SN2025new"]
+    assert q.items == [("SN2025new", False)]
+
+    # Pass 2 moves seamlessly to next epoch (sne-2020-2024) -> SN2024old
+    r2 = feeder.feed_next_batch(queue=q, root=tmp_path, batch_size=5, queue_watermark=25, state_path=state_file)
+    assert r2["names"] == ["SN2024old"]
+
+    # Pass 3 respects 7-day cooldown -> caught_up (0 enqueued)
+    r3 = feeder.feed_next_batch(queue=q, root=tmp_path, batch_size=5, queue_watermark=25, state_path=state_file)
+    assert r3["enqueued"] == 0
+

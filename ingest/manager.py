@@ -235,6 +235,24 @@ def is_event_stale(event_data: Dict[str, Any], file_path: Optional[Path]) -> Tup
     if not has_cosmology or (photo_count <= 1 and spec_count == 0):
         return True, 0
 
+    # Modern all-sky + multi-wavelength pipeline check: historical events that
+    # predate ASAS-SN V3 / Swift UVOT / Lasair / ATLAS / calibrated spectra stay
+    # eligible for ONE automatic upgrade pass, then return to static archive TTL.
+    ingest_map = event.get("photometry_ingest")
+    if not isinstance(ingest_map, dict) or "asassn" not in ingest_map or "swift_uvot" not in ingest_map:
+        return True, 0
+    if get_atlas_api_token():
+        ast = (ingest_map.get("atlas") or {}).get("status") if isinstance(ingest_map.get("atlas"), dict) else None
+        if ast in (None, "unconfigured"):
+            return True, 0
+    if get_lasair_api_token():
+        lst = (ingest_map.get("lasair") or {}).get("status") if isinstance(ingest_map.get("lasair"), dict) else None
+        if lst in (None, "unconfigured"):
+            return True, 0
+    specs = event.get("spectra") or []
+    if specs and not any(isinstance(s, dict) and s.get("u_fluxes") for s in specs):
+        return True, 0
+
     disc_date = parse_event_discovery_date(event)
     if not disc_date:
         return False, 86400 * 365
