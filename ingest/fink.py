@@ -35,7 +35,9 @@ except Exception:  # noqa: BLE001
 
 logger = logging.getLogger(__name__)
 
-CACHE_DIR = Path("ingest/cache/fink")
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_DIR = _cache_dir("fink")
 LSST_CACHE_DIR = CACHE_DIR / "lsst"
 LSST_CONE_CACHE_DIR = CACHE_DIR / "lsst_cones"
 ZTF_CACHE_DIR = CACHE_DIR / "ztf"

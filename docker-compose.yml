@@ -15,10 +15,10 @@ services:
       # first, so a container always writes to durable storage even if the image
       # also ships a baked copy of the corpus.
       - SNE_DATA_DIR=/data/astrocats/astrocats/supernovae/output
-      # Mutable runtime JSON (recent-events / recent-catalog) lives here, not in
-      # serve/www/assets/, so a redeploy cannot reset it to the image's copy.
-      # Only these two files are mutable; CSS/JS stay in the image.
+      # Mutable runtime JSON (recent-events / recent-catalog) + durable survey
+      # caches live here, not in /app, so a redeploy cannot reset them.
       - SNE_RUNTIME_DIR=/data/sne-runtime
+      - SNE_CACHE_DIR=/data/sne-runtime/cache
       # Bounded enrichment queue. Enrichment runs off the request path; these
       # limits stop a provider outage from turning into an unbounded thread pile.
       - SNE_ENRICH_QUEUE_MAX=256

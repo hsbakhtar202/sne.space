@@ -22,7 +22,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-CACHE_DIR = Path("ingest/cache/atlas")
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_DIR = _cache_dir("atlas")
 _ATLAS_RATE_LIMITED_UNTIL: float = 0.0
 _PENDING_TASK_TTL_SECONDS: float = 6.0 * 3600.0
 

@@ -26,7 +26,9 @@ SOUSA_BIBCODE = "2014Ap&SS.354...89B"
 SOUSA_REFERENCE = "Brown et al. (2014)"
 SOUSA_HOMEPAGE = "https://pbrown801.github.io/SOUSA/"
 
-CACHE_DIR = Path(__file__).parent / "cache" / "swift"
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_DIR = _cache_dir("swift")
 INDEX_CACHE_PATH = CACHE_DIR / "sousa_index.json"
 INDEX_TTL_SECONDS = 86400  # 24 hours
 LC_TTL_SECONDS = 86400 * 7  # 7 days

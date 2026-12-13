@@ -4415,6 +4415,11 @@ class Handler(SimpleHTTPRequestHandler):
                 payload["corpus_upgrade"] = get_feeder_status()
             except Exception:
                 pass
+            if _data_paths is not None:
+                try:
+                    payload["persistence"] = _data_paths.persistence_diagnostics(_deployed_revision())
+                except Exception:
+                    pass
             self._send(200, "application/json; charset=utf-8",
                        json.dumps(payload).encode("utf-8"), {"Cache-Control": "no-store"})
             return
@@ -6280,6 +6285,10 @@ def _health_payload() -> dict:
         "outbound": _outbound_snapshot(),
         "data_dir": str(DATA_OUT),
         "data_dir_exists": DATA_OUT.is_dir(),
+        "persistence": (
+            _data_paths.persistence_diagnostics(_deployed_revision())
+            if _data_paths is not None else {}
+        ),
         "catalog_store": store_stats,
         "page_cache": _PAGE_CACHE.stats(),
         # Cold-render concurrency bound. A non-zero queue depth here means requests
@@ -6307,6 +6316,19 @@ def main():
             _data_paths.ensure_static_link()
         except Exception as exc:
             print(f"[data_paths] link skipped: {exc}", flush=True)
+        try:
+            _rev = _deployed_revision()
+            _ds = _data_paths.record_persistence_sentinel(_data_paths.resolve_output_dir(), _rev)
+            _rs = _data_paths.record_persistence_sentinel(_data_paths.resolve_runtime_dir(), _rev)
+            _diag = _data_paths.persistence_diagnostics(_rev)
+            print(
+                f"[persistence] data_boot={_ds.get('boot_count')} runtime_boot={_rs.get('boot_count')} "
+                f"data_on_mount={_diag.get('data_on_mount')} runtime_on_mount={_diag.get('runtime_on_mount')} "
+                f"cache_dir={_diag.get('cache_dir')} warning={_diag.get('warning')}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[persistence] sentinel failed: {exc}", flush=True)
     print(f"[data_paths] event corpus: {DATA_OUT}", flush=True)
     # Warm names cache & spatial cone index
     _names_maps()

@@ -32,8 +32,10 @@ from ingest.spectra_utils import (
 
 logger = logging.getLogger(__name__)
 
-CACHE_META_DIR = Path("ingest/cache/tns/metadata")
-CACHE_SPEC_DIR = Path("ingest/cache/tns/spectra")
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_META_DIR = _cache_dir("tns", "metadata")
+CACHE_SPEC_DIR = _cache_dir("tns", "spectra")
 
 TNS_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "

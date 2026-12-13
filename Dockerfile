@@ -20,22 +20,19 @@ COPY . /app
 
 # Ensure proper environment variables.
 #
-# SNE_DATA_DIR points the writable event corpus at the durable volume. Event JSON
-# is the only stateful data the service owns; serve/data_paths.py resolves this
-# first so a mounted volume always wins over the baked copy.
+# All mutable state lives under /data so EasyPanel / Docker operators only need
+# ONE persistent volume mounted at /data (or separate mounts for SNE_DATA_DIR
+# and SNE_RUNTIME_DIR). Do NOT declare Dockerfile VOLUME directives here: a
+# subpath VOLUME in the image causes Docker to overlay an anonymous ephemeral
+# volume over a parent /data mount, wiping runtime data on every redeploy.
 ENV PYTHONUNBUFFERED=1 \
     OSC_HOST=0.0.0.0 \
     OSC_PORT=8080 \
     PHP_BIN=php \
     SNE_DATA_DIR=/data/astrocats/astrocats/supernovae/output \
     SNE_RUNTIME_DIR=/data/sne-runtime \
+    SNE_CACHE_DIR=/data/sne-runtime/cache \
     SNE_GIT_REVISION=unknown
-
-# Mutable runtime JSON (recent-events.json, recent-catalog.min.json) lives here so a
-# redeploy cannot reset it to the image's build-time copy. Declared as a VOLUME so a
-# plain `docker run` keeps the data across container replacement, matching compose.
-# Only these two files are mutable; CSS/JS/fonts stay in the image layer.
-VOLUME ["/data/sne-runtime"]
 
 # Stamp the build with the commit it came from. Without this there is no way to tell
 # which revision is actually deployed: a health check that returns 200 proves *a*

@@ -30,8 +30,9 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _WWW = _REPO_ROOT / "serve" / "www"
 _BAKED_OUTPUT = _WWW / URL_PREFIX
 
-# Container mount point used by docker-compose.yml.
-_MOUNT_OUTPUT = Path("/data/astrocats/supernovae/output")
+# Container mount point used by docker-compose.yml and Dockerfile.
+_MOUNT_OUTPUT = Path("/data/astrocats/astrocats/supernovae/output")
+_LEGACY_MOUNT_OUTPUT = Path("/data/astrocats/supernovae/output")
 
 _EPOCH_DIRS = (
     "sne-pre-1990",
@@ -84,7 +85,7 @@ def resolve_output_dir() -> Path:
             pass
         return root
 
-    for cand in (_BAKED_OUTPUT, _MOUNT_OUTPUT):
+    for cand in (_BAKED_OUTPUT, _MOUNT_OUTPUT, _LEGACY_MOUNT_OUTPUT):
         if _looks_like_corpus(cand):
             return cand
     # Nothing pre-populated: prefer the container mount when it exists as a
@@ -274,3 +275,177 @@ def ensure_static_link() -> None:
         # Symlinks are unavailable on some volume drivers; URL mapping in
         # url_to_path() still covers the mounted case.
         return
+
+
+# ---------------------------------------------------------------------------
+# Persistent survey/astrophysics cache directory & mount diagnostics
+# ---------------------------------------------------------------------------
+
+_LOCAL_CACHE_DIR = _REPO_ROOT / "ingest" / "cache"
+_SENTINEL_FILENAME = ".persistence_sentinel.json"
+
+
+def resolve_cache_dir() -> Path:
+    """Return the writable root directory for survey/provider disk caches.
+
+    Resolution order:
+    1. ``SNE_CACHE_DIR`` environment variable, if set and non-empty.
+    2. ``<SNE_RUNTIME_DIR>/cache`` when ``SNE_RUNTIME_DIR`` is explicitly set
+       or ``/data`` exists (so all container caches live on durable storage
+       rather than ephemeral ``/app/ingest/cache``).
+    3. ``<repo>/ingest/cache`` for local development.
+    """
+    env = (os.environ.get("SNE_CACHE_DIR") or "").strip()
+    if env:
+        root = Path(env).expanduser()
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return root
+
+    rt_env = (os.environ.get("SNE_RUNTIME_DIR") or "").strip()
+    if rt_env:
+        root = Path(rt_env).expanduser() / "cache"
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return root
+
+    if Path("/data").is_dir():
+        root = _MOUNT_RUNTIME / "cache"
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return root
+
+    try:
+        _LOCAL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return _LOCAL_CACHE_DIR
+
+
+CACHE_DIR = resolve_cache_dir()
+
+
+def _path_is_on_separate_mount(target: Path, reference: Path = Path("/app")) -> bool | None:
+    """Detect whether ``target`` resides on a mounted volume distinct from ``reference``.
+
+    Returns ``None`` outside Linux container layouts where ``reference`` does
+    not exist, ``True`` when ``st_dev`` differs from ``reference`` (proving a
+    separate mount/volume backs ``target``), and ``False`` when ``target`` lives
+    on the same ephemeral root filesystem as ``reference``.
+    """
+    try:
+        if not reference.exists():
+            return None
+        ref_dev = os.stat(reference).st_dev
+        probe = target
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        return os.stat(probe).st_dev != ref_dev
+    except OSError:
+        return None
+
+
+def _read_sentinel(directory: Path) -> dict | None:
+    import json
+
+    sentinel_path = directory / _SENTINEL_FILENAME
+    if not sentinel_path.is_file():
+        return None
+    try:
+        data = json.loads(sentinel_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def record_persistence_sentinel(directory: Path, revision: str = "unknown") -> dict:
+    """Atomically create or increment a persistence sentinel in ``directory``.
+
+    ``volume_id`` is minted once on first boot and preserved across restarts;
+    ``boot_count`` increments every time a process starts against the same
+    directory. A ``boot_count >= 2`` after a redeploy proves the volume survived
+    container replacement.
+    """
+    import datetime as _dt
+    import json
+    import uuid
+
+    now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    directory.mkdir(parents=True, exist_ok=True)
+    sentinel_path = directory / _SENTINEL_FILENAME
+    existing = _read_sentinel(directory) or {}
+
+    volume_id = str(existing.get("volume_id") or uuid.uuid4())
+    try:
+        boot_count = int(existing.get("boot_count") or 0) + 1
+    except (TypeError, ValueError):
+        boot_count = 1
+    first_boot_at = str(existing.get("first_boot_at") or now_iso)
+    revs = list(existing.get("revisions_seen") or [])
+    if revision and revision not in revs:
+        revs.append(revision)
+    revs = revs[-20:]
+
+    payload = {
+        "volume_id": volume_id,
+        "boot_count": boot_count,
+        "first_boot_at": first_boot_at,
+        "last_boot_at": now_iso,
+        "last_revision": revision,
+        "revisions_seen": revs,
+    }
+    tmp = sentinel_path.with_name(f".{_SENTINEL_FILENAME}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, sentinel_path)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return payload
+
+
+def persistence_diagnostics(revision: str = "") -> dict:
+    """Return live persistence status for ``/health`` and operator checks."""
+    data_dir = resolve_output_dir()
+    runtime_dir = resolve_runtime_dir()
+    cache_dir = resolve_cache_dir()
+
+    data_on_mount = _path_is_on_separate_mount(data_dir)
+    runtime_on_mount = _path_is_on_separate_mount(runtime_dir)
+    cache_on_mount = _path_is_on_separate_mount(cache_dir)
+
+    data_sentinel = _read_sentinel(data_dir) or {}
+    runtime_sentinel = _read_sentinel(runtime_dir) or {}
+
+    warnings: list[str] = []
+    if data_on_mount is False:
+        warnings.append(f"data_dir ({data_dir}) is on ephemeral container rootfs — mount a persistent volume at /data")
+    if runtime_on_mount is False:
+        warnings.append(f"runtime_dir ({runtime_dir}) is on ephemeral container rootfs — mount a persistent volume at /data")
+    if cache_on_mount is False:
+        warnings.append(f"cache_dir ({cache_dir}) is on ephemeral container rootfs — mount a persistent volume at /data")
+
+    return {
+        "data_dir": str(data_dir),
+        "runtime_dir": str(runtime_dir),
+        "cache_dir": str(cache_dir),
+        "data_on_mount": data_on_mount,
+        "runtime_on_mount": runtime_on_mount,
+        "cache_on_mount": cache_on_mount,
+        "data_boot_count": data_sentinel.get("boot_count"),
+        "data_volume_id": data_sentinel.get("volume_id"),
+        "runtime_boot_count": runtime_sentinel.get("boot_count"),
+        "runtime_volume_id": runtime_sentinel.get("volume_id"),
+        "runtime_first_boot_at": runtime_sentinel.get("first_boot_at"),
+        "revisions_seen": runtime_sentinel.get("revisions_seen") or ([] if not revision else [revision]),
+        "warning": "; ".join(warnings) if warnings else None,
+    }

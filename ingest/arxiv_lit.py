@@ -19,7 +19,9 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-CACHE_DIR = Path("ingest/cache/arxiv")
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_DIR = _cache_dir("arxiv")
 _DEFAULT_TTL_S = 14 * 86400
 _ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
 

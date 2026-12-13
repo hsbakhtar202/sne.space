@@ -15,8 +15,10 @@ except Exception:  # noqa: BLE001
 
 logger = logging.getLogger(__name__)
 
-CACHE_DIR = Path("ingest/cache/alerce")
-CONE_CACHE_DIR = Path("ingest/cache/alerce/cones")
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_DIR = _cache_dir("alerce")
+CONE_CACHE_DIR = CACHE_DIR / "cones"
 FID_TO_BAND = {1: "g", 2: "r", 3: "i"}
 
 

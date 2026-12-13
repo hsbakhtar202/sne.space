@@ -21,8 +21,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
-RESOLVE_CACHE_DIR = Path("ingest/cache/asassn/resolve")
-LC_CACHE_DIR = Path("ingest/cache/asassn/lc")
+from ingest.cache_paths import cache_dir as _cache_dir
+
+RESOLVE_CACHE_DIR = _cache_dir("asassn", "resolve")
+LC_CACHE_DIR = _cache_dir("asassn", "lc")
 
 # ASAS-SN V3 Q5 subtraction quality bitmask (bits 0..4, per Sky Patrol V3 docs)
 ASASSN_SUB_QUALITY_MASK = 0x17

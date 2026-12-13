@@ -37,10 +37,32 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-CACHE_DIR = Path(__file__).parent / "cache"
+_BAKED_CACHE_DIR = Path(__file__).parent / "cache"
+try:
+    from serve.data_paths import resolve_cache_dir as _resolve_cache_dir
+    _base_cache = _resolve_cache_dir()
+    # Keep local checkout writing to serve/cache unless SNE_CACHE_DIR or container
+    # /data / SNE_RUNTIME_DIR is active so local dev paths don't shift unexpectedly.
+    if (os.environ.get("SNE_CACHE_DIR") or "").strip() or (os.environ.get("SNE_RUNTIME_DIR") or "").strip() or Path("/data").is_dir():
+        CACHE_DIR = _base_cache / "astro"
+    else:
+        CACHE_DIR = _BAKED_CACHE_DIR
+except Exception:
+    CACHE_DIR = _BAKED_CACHE_DIR
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 DUST_CACHE_FILE = CACHE_DIR / "dust_cache.json"
 HOST_CACHE_FILE = CACHE_DIR / "host_cache.json"
+
+# Seed persistent astro caches once from baked serve/cache/ if absent on volume.
+if CACHE_DIR != _BAKED_CACHE_DIR:
+    for _cname in ("dust_cache.json", "host_cache.json"):
+        _dst = CACHE_DIR / _cname
+        _src = _BAKED_CACHE_DIR / _cname
+        if not _dst.is_file() and _src.is_file():
+            try:
+                _dst.write_bytes(_src.read_bytes())
+            except OSError:
+                pass
 
 # In-memory caches to guarantee sub-millisecond retrieval on hot loops
 _DUST_CACHE: dict[str, dict] = {}

@@ -36,8 +36,10 @@ LASAIR_API_BASE = "https://lasair-ztf.lsst.ac.uk/api"
 LASAIR_BIBCODE = "2019RNAAS...3...26S"
 LASAIR_REFERENCE = "Smith et al. (2019)"
 
-CACHE_DIR = Path(__file__).parent / "cache" / "yse_dr1"
-LASAIR_CACHE_DIR = Path(__file__).parent / "cache" / "lasair"
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_DIR = _cache_dir("yse_dr1")
+LASAIR_CACHE_DIR = _cache_dir("lasair")
 
 # YSE DR1 SNANA filter mapping per official README:
 # g, r, i, z -> Pan-STARRS1 (GPC1); X -> ZTF-g; Y -> ZTF-r

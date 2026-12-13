@@ -189,4 +189,31 @@ else
     echo "[entrypoint] WARNING: $TNS_ZIP_NAME missing from image and runtime — EnrichQueue cannot create events from TNS"
 fi
 
+# Persistent survey/astrophysics cache directory (WISeREP spectra, ATLAS tasks,
+# Gaia/Swift indexes, Sherlock/Lasair, ALeRCE, Fink, ASAS-SN, dust/host caches).
+CACHE_DIR="${SNE_CACHE_DIR:-$RUNTIME_DIR/cache}"
+mkdir -p "$CACHE_DIR/astro"
+for cname in dust_cache.json host_cache.json; do
+    if [ ! -f "$CACHE_DIR/astro/$cname" ] && [ -f "/app/serve/cache/$cname" ]; then
+        cp -a "/app/serve/cache/$cname" "$CACHE_DIR/astro/$cname" 2>/dev/null || true
+    fi
+done
+echo "[entrypoint] survey cache directory: $CACHE_DIR"
+
+# Log mount verification so deploy logs immediately show whether /data is backed
+# by a real persistent volume or still on the ephemeral container rootfs.
+app_dev=$(stat -c '%d' /app 2>/dev/null || echo "")
+data_dev=$(stat -c '%d' "$DATA_DIR" 2>/dev/null || echo "")
+rt_dev=$(stat -c '%d' "$RUNTIME_DIR" 2>/dev/null || echo "")
+if [ -n "$app_dev" ] && [ "$app_dev" = "$data_dev" ]; then
+    echo "[entrypoint] WARNING: DATA_DIR ($DATA_DIR) is on the ephemeral container rootfs! Mount a persistent volume at /data in EasyPanel."
+elif [ -n "$data_dev" ]; then
+    echo "[entrypoint] PERSISTENCE OK: DATA_DIR ($DATA_DIR) is on persistent mount (dev=$data_dev)"
+fi
+if [ -n "$app_dev" ] && [ "$app_dev" = "$rt_dev" ]; then
+    echo "[entrypoint] WARNING: RUNTIME_DIR ($RUNTIME_DIR) is on the ephemeral container rootfs! Mount a persistent volume at /data in EasyPanel."
+elif [ -n "$rt_dev" ]; then
+    echo "[entrypoint] PERSISTENCE OK: RUNTIME_DIR ($RUNTIME_DIR) is on persistent mount (dev=$rt_dev)"
+fi
+
 exec "$@"

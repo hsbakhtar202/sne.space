@@ -21,7 +21,9 @@ from typing import Any, Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
-CACHE_DIR = Path("ingest/cache/gaia")
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_DIR = _cache_dir("gaia")
 LC_CACHE_DIR = CACHE_DIR / "lc"
 INDEX_CACHE_PATH = CACHE_DIR / "alerts_index.csv"
 

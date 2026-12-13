@@ -26,8 +26,10 @@ from ingest.spectra_utils import (
 
 logger = logging.getLogger(__name__)
 
-CACHE_META_DIR = Path("ingest/cache/wiserep/metadata")
-CACHE_SPEC_DIR = Path("ingest/cache/wiserep/spectra")
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_META_DIR = _cache_dir("wiserep", "metadata")
+CACHE_SPEC_DIR = _cache_dir("wiserep", "spectra")
 
 
 def clean_object_name_for_wiserep(name: str) -> str:

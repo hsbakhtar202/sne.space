@@ -23,7 +23,9 @@ from ingest.tns_spectra import TNS_USER_AGENT, clean_object_name, parse_tns_date
 
 logger = logging.getLogger(__name__)
 
-CACHE_DIR = Path("ingest/cache/tns/photometry")
+from ingest.cache_paths import cache_dir as _cache_dir
+
+CACHE_DIR = _cache_dir("tns", "photometry")
 
 # Coverage statuses recorded on event["photometry_ingest"]["tns"]["status"].
 STATUS_OK = "ok"
