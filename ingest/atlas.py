@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = Path("ingest/cache/atlas")
+_ATLAS_RATE_LIMITED_UNTIL: float = 0.0
+_PENDING_TASK_TTL_SECONDS: float = 6.0 * 3600.0
 
 
 def _atlas_base() -> str:
@@ -41,20 +43,27 @@ def fetch_atlas_forced_photometry(
     mjd_max: Optional[float] = None,
     use_cache: bool = True,
     max_cache_age: Optional[int] = None,
-    poll_timeout: float = 45.0,
+    poll_timeout: float = 2.5,
 ) -> Optional[str]:
-    """Fetch ATLAS forced photometry table for sky coordinates.
+    """Fetch ATLAS forced photometry table for sky coordinates (non-blocking async queue).
 
-    Returns cached table text if present, or submits & polls the ATLAS Forced
-    Photometry API when ``ATLAS_API_TOKEN`` / ``SNE_ATLAS_API_TOKEN`` is set.
-    Returns ``None`` cleanly without network delay if unconfigured.
+    - Returns cached table text immediately if present.
+    - Checks any previously submitted pending task (``{name}.task.json``) first
+      so we never submit duplicate jobs or block enrichment workers waiting on
+      ATLAS's 30–120 s remote queue.
+    - Submits a new task when none is pending, persists ``task_url``, performs a
+      brief check up to ``poll_timeout`` seconds (default 2.5 s), and returns
+      ``None`` cleanly if still running so the next pass harvests the result.
+    - Returns ``None`` cleanly without network delay if unconfigured or rate-limited.
     """
+    global _ATLAS_RATE_LIMITED_UNTIL
     safe_name = re.sub(r"[^A-Za-z0-9_.\-]+", "_", clean_name.strip())
     if not safe_name:
         return None
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_path = CACHE_DIR / f"{safe_name}.txt"
+    task_path = CACHE_DIR / f"{safe_name}.task.json"
 
     if use_cache and cache_path.is_file():
         is_fresh = True
@@ -70,6 +79,9 @@ def fetch_atlas_forced_photometry(
     if not token:
         return None
 
+    if time.time() < _ATLAS_RATE_LIMITED_UNTIL:
+        return None
+
     base = _atlas_base()
     headers = {
         "Authorization": f"Token {token}",
@@ -77,42 +89,69 @@ def fetch_atlas_forced_photometry(
         "User-Agent": "OpenSupernovaCatalog-Ingest/2.0 (https://sne.space)",
     }
 
-    form_data: Dict[str, Any] = {
-        "ra": f"{ra_deg:.6f}",
-        "dec": f"{dec_deg:.6f}",
-        "send_email": "false",
-    }
-    if mjd_min is not None:
-        form_data["mjd_min"] = f"{mjd_min:.2f}"
-    if mjd_max is not None:
-        form_data["mjd_max"] = f"{mjd_max:.2f}"
-
-    body = urllib.parse.urlencode(form_data).encode("utf-8")
-    req = urllib.request.Request(f"{base}/queue/", data=body, headers=headers, method="POST")
-
+    # Check if an earlier pass already queued an ATLAS job for this event
     task_url: Optional[str] = None
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            if resp.status in (200, 201):
-                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-                task_url = payload.get("url")
-    except urllib.error.HTTPError as e:
-        logger.warning("ATLAS queue submit HTTP %s for %s", e.code, clean_name)
-        return None
-    except Exception as e:
-        logger.warning("ATLAS queue submit failed for %s: %s", clean_name, e)
-        return None
+    if task_path.is_file():
+        try:
+            tinfo = json.loads(task_path.read_text(encoding="utf-8"))
+            submitted_at = float(tinfo.get("submitted_at", 0.0))
+            if (time.time() - submitted_at) < _PENDING_TASK_TTL_SECONDS and tinfo.get("url"):
+                task_url = str(tinfo["url"])
+            else:
+                task_path.unlink(missing_ok=True)
+        except Exception:
+            task_path.unlink(missing_ok=True)
 
+    # Submit a new task only if none is currently pending
     if not task_url:
-        return None
+        form_data: Dict[str, Any] = {
+            "ra": f"{ra_deg:.6f}",
+            "dec": f"{dec_deg:.6f}",
+            "send_email": "false",
+        }
+        if mjd_min is not None:
+            form_data["mjd_min"] = f"{mjd_min:.2f}"
+        if mjd_max is not None:
+            form_data["mjd_max"] = f"{mjd_max:.2f}"
 
-    # Poll until finishtimestamp is populated or poll_timeout expires
-    deadline = time.time() + poll_timeout
+        body = urllib.parse.urlencode(form_data).encode("utf-8")
+        req = urllib.request.Request(f"{base}/queue/", data=body, headers=headers, method="POST")
+
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if resp.status in (200, 201):
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    task_url = payload.get("url")
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                retry_after = float(e.headers.get("Retry-After") or 300)
+                _ATLAS_RATE_LIMITED_UNTIL = time.time() + max(60.0, min(retry_after, 900.0))
+                logger.warning("ATLAS queue rate-limited (HTTP 429); backing off %.0fs", retry_after)
+            else:
+                logger.warning("ATLAS queue submit HTTP %s for %s", e.code, clean_name)
+            return None
+        except Exception as e:
+            logger.warning("ATLAS queue submit failed for %s: %s", clean_name, e)
+            return None
+
+        if not task_url:
+            return None
+        try:
+            task_path.write_text(
+                json.dumps({"url": task_url, "submitted_at": time.time()}),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    # Brief non-blocking check (never stall workers for 45s on remote queue)
+    deadline = time.time() + max(0.0, float(poll_timeout))
     result_url: Optional[str] = None
-    while time.time() < deadline:
+    task_failed = False
+    while True:
         try:
             poll_req = urllib.request.Request(task_url, headers=headers)
-            with urllib.request.urlopen(poll_req, timeout=12) as resp:
+            with urllib.request.urlopen(poll_req, timeout=8) as resp:
                 if resp.status == 200:
                     st = json.loads(resp.read().decode("utf-8", errors="replace"))
                     if st.get("finishtimestamp") and st.get("result_url"):
@@ -120,29 +159,45 @@ def fetch_atlas_forced_photometry(
                         break
                     if st.get("error_msg"):
                         logger.warning("ATLAS task error for %s: %s", clean_name, st["error_msg"])
+                        task_failed = True
                         break
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                task_failed = True
+            elif e.code == 429:
+                _ATLAS_RATE_LIMITED_UNTIL = time.time() + 300.0
+            break
         except Exception as e:
             logger.debug("ATLAS poll failed for %s: %s", clean_name, e)
             break
-        time.sleep(2.5)
+        if time.time() >= deadline:
+            break
+        time.sleep(min(1.5, max(0.1, deadline - time.time())))
+
+    if task_failed:
+        task_path.unlink(missing_ok=True)
+        return None
 
     if not result_url:
+        # Leave task_path intact so the next enrichment pass harvests it instantly
         return None
 
     text_data: Optional[str] = None
     try:
         res_req = urllib.request.Request(result_url, headers=headers)
-        with urllib.request.urlopen(res_req, timeout=20) as resp:
+        with urllib.request.urlopen(res_req, timeout=15) as resp:
             if resp.status == 200:
                 text_data = resp.read().decode("utf-8", errors="replace")
     except Exception as e:
         logger.warning("ATLAS result download failed for %s: %s", clean_name, e)
         return None
 
+    task_path.unlink(missing_ok=True)
+
     # Clean up remote task queue politely
     try:
         del_req = urllib.request.Request(task_url, headers=headers, method="DELETE")
-        urllib.request.urlopen(del_req, timeout=8).close()
+        urllib.request.urlopen(del_req, timeout=5).close()
     except Exception:
         pass
 

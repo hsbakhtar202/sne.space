@@ -97,35 +97,21 @@ def _fetch_text(url: str, timeout: int = 8) -> Optional[str]:
     return None
 
 
-def find_gaia_alert_from_index(
-    canonical_name: str,
-    ra_deg: Optional[float] = None,
-    dec_deg: Optional[float] = None,
-    radius_arcsec: float = 6.0,
-    allow_download: bool = False,
-    index_max_age: int = 86400,
-    timeout: int = 12,
-) -> Optional[str]:
-    """Match a transient against the Gaia Alerts CSV index by TNS name or sky coordinates."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    need_dl = not INDEX_CACHE_PATH.is_file() or (time.time() - INDEX_CACHE_PATH.stat().st_mtime) > index_max_age
-    if need_dl and allow_download:
-        txt = _fetch_text(f"{_gaia_base()}/alerts.csv", timeout=timeout)
-        if txt and "Name" in txt[:200]:
-            try:
-                tmp = INDEX_CACHE_PATH.with_name(f".{INDEX_CACHE_PATH.name}.tmp.{os.getpid()}")
-                tmp.write_text(txt, encoding="utf-8")
-                os.replace(tmp, INDEX_CACHE_PATH)
-            except Exception:
-                pass
+_GAIA_DL_FAILED_UNTIL: float = 0.0
+_GAIA_INDEX_MEM_MTIME: float = 0.0
+_GAIA_INDEX_BY_TNS: Dict[str, str] = {}
+_GAIA_INDEX_COORDS: List[Tuple[str, float, float]] = []
 
+
+def _load_gaia_index_memory() -> None:
+    global _GAIA_INDEX_MEM_MTIME, _GAIA_INDEX_BY_TNS, _GAIA_INDEX_COORDS
     if not INDEX_CACHE_PATH.is_file():
-        return None
-
-    bare_target = re.sub(r"^(SN|AT)\s*", "", canonical_name.strip(), flags=re.I).lower()
-    best_id: Optional[str] = None
-    best_sep = radius_arcsec + 1.0
-
+        return
+    mtime = INDEX_CACHE_PATH.stat().st_mtime
+    if _GAIA_INDEX_MEM_MTIME == mtime and (_GAIA_INDEX_BY_TNS or _GAIA_INDEX_COORDS):
+        return
+    by_tns: Dict[str, str] = {}
+    coords: List[Tuple[str, float, float]] = []
     try:
         with INDEX_CACHE_PATH.open("r", encoding="utf-8", errors="replace") as fh:
             reader = csv.DictReader(fh)
@@ -136,22 +122,68 @@ def find_gaia_alert_from_index(
                 tns_val = (row.get("TNSid") or row.get("TNS") or "").strip()
                 if tns_val:
                     bare_tns = re.sub(r"^(SN|AT)\s*", "", tns_val, flags=re.I).lower()
-                    if bare_tns == bare_target:
-                        return g_name
-                if ra_deg is not None and dec_deg is not None:
-                    try:
-                        r_val = float(row.get("RaDeg") or row.get("RA") or "")
-                        d_val = float(row.get("DecDeg") or row.get("Dec") or "")
-                    except ValueError:
-                        continue
-                    if abs(d_val - dec_deg) > (radius_arcsec / 3600.0 + 0.01):
-                        continue
-                    sep = _angular_sep_arcsec(ra_deg, dec_deg, r_val, d_val)
-                    if sep <= radius_arcsec and sep < best_sep:
-                        best_sep = sep
-                        best_id = g_name
+                    if bare_tns:
+                        by_tns[bare_tns] = g_name
+                try:
+                    r_val = float(row.get("RaDeg") or row.get("RA") or "")
+                    d_val = float(row.get("DecDeg") or row.get("Dec") or "")
+                    coords.append((g_name, r_val, d_val))
+                except ValueError:
+                    continue
+        _GAIA_INDEX_BY_TNS = by_tns
+        _GAIA_INDEX_COORDS = coords
+        _GAIA_INDEX_MEM_MTIME = mtime
     except Exception as e:
-        logger.debug("Error reading Gaia alerts index: %s", e)
+        logger.debug("Error loading Gaia alerts index into memory: %s", e)
+
+
+def find_gaia_alert_from_index(
+    canonical_name: str,
+    ra_deg: Optional[float] = None,
+    dec_deg: Optional[float] = None,
+    radius_arcsec: float = 6.0,
+    allow_download: bool = False,
+    index_max_age: int = 86400,
+    timeout: int = 12,
+) -> Optional[str]:
+    """Match a transient against the Gaia Alerts CSV index by TNS name or sky coordinates."""
+    global _GAIA_DL_FAILED_UNTIL
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    need_dl = not INDEX_CACHE_PATH.is_file() or (time.time() - INDEX_CACHE_PATH.stat().st_mtime) > index_max_age
+    if need_dl and allow_download and time.time() >= _GAIA_DL_FAILED_UNTIL:
+        txt = _fetch_text(f"{_gaia_base()}/alerts.csv", timeout=timeout)
+        if txt and "Name" in txt[:200]:
+            try:
+                tmp = INDEX_CACHE_PATH.with_name(f".{INDEX_CACHE_PATH.name}.tmp.{os.getpid()}")
+                tmp.write_text(txt, encoding="utf-8")
+                os.replace(tmp, INDEX_CACHE_PATH)
+            except Exception:
+                pass
+        else:
+            # Back off 1 hour on network/timeout failure so workers don't stall
+            _GAIA_DL_FAILED_UNTIL = time.time() + 3600.0
+
+    if not INDEX_CACHE_PATH.is_file():
+        return None
+
+    _load_gaia_index_memory()
+    bare_target = re.sub(r"^(SN|AT)\s*", "", canonical_name.strip(), flags=re.I).lower()
+    if bare_target in _GAIA_INDEX_BY_TNS:
+        return _GAIA_INDEX_BY_TNS[bare_target]
+
+    if ra_deg is None or dec_deg is None:
+        return None
+
+    best_id: Optional[str] = None
+    best_sep = radius_arcsec + 1.0
+    dec_pad = radius_arcsec / 3600.0 + 0.01
+    for g_name, r_val, d_val in _GAIA_INDEX_COORDS:
+        if abs(d_val - dec_deg) > dec_pad:
+            continue
+        sep = _angular_sep_arcsec(ra_deg, dec_deg, r_val, d_val)
+        if sep <= radius_arcsec and sep < best_sep:
+            best_sep = sep
+            best_id = g_name
 
     return best_id
 
