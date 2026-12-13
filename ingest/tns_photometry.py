@@ -297,6 +297,21 @@ def photometry_merge(
     return merged
 
 
+# Circuit breaker for unauthenticated wis-tns.org HTML 403 blocks so cloud IPs
+# never hammer wis-tns.org per object while waiting for TNS bot credentials.
+_TNS_HTML_FORBIDDEN_UNTIL: float = 0.0
+_TNS_HTML_FORBIDDEN_COOLDOWN_S: float = 1800.0
+
+
+def _build_tns_marker_ua(bot_id: str, bot_name: str) -> str:
+    marker: Dict[str, Any] = {"type": "bot"}
+    if bot_id:
+        marker["tns_id"] = int(bot_id) if bot_id.isdigit() else bot_id
+    if bot_name:
+        marker["name"] = bot_name
+    return "tns_marker" + json.dumps(marker, separators=(",", ":"))
+
+
 def _fetch_tns_api_photometry(clean_name: str, timeout: int) -> Optional[Dict[str, Any]]:
     """Try the authenticated TNS object API when credentials are configured.
 
@@ -312,25 +327,13 @@ def _fetch_tns_api_photometry(clean_name: str, timeout: int) -> Optional[Dict[st
 
     api_base = (os.environ.get("SNE_TNS_API_BASE") or "https://www.wis-tns.org/api/get").rstrip("/")
     url = f"{api_base}/object"
-    markers = []
-    if bot_id:
-        markers.append(f'tns_id="{bot_id}"')
-    if bot_name:
-        markers.append(f'tns_name="{bot_name}"')
-    markers.append(f'api_key="{api_key}"')
-    headers = {
-        "User-Agent": TNS_USER_AGENT,
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "User-Agent": f'tns_marker {{"{"; ".join(markers)}"}}',
-    }
-    # TNS expects form field ``api_key`` + JSON body ``data``.
+    # TNS expects form field ``api_key`` + JSON body ``data`` + official JSON tns_marker UA.
     import urllib.parse
 
     payload = json.dumps({"objname": clean_name, "photometry": "1"})
     body = urllib.parse.urlencode({"api_key": api_key, "data": payload}).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers={
-        "User-Agent": headers["User-Agent"],
+        "User-Agent": _build_tns_marker_ua(bot_id, bot_name),
         "Content-Type": "application/x-www-form-urlencoded",
         "Accept": "application/json",
     }, method="POST")
@@ -501,7 +504,13 @@ def fetch_tns_photometry(
             return result
 
     # 2) HTML object page (same transport as spectra ingest).
-    tns_object_base = (os.environ.get("SNE_TNS_OBJECT_BASE") or "https://www.wis-tns.org/object").rstrip("/")
+    global _TNS_HTML_FORBIDDEN_UNTIL
+    custom_obj_base = (os.environ.get("SNE_TNS_OBJECT_BASE") or "").strip()
+    tns_object_base = (custom_obj_base or "https://www.wis-tns.org/object").rstrip("/")
+    if not custom_obj_base and time.time() < _TNS_HTML_FORBIDDEN_UNTIL:
+        result["status"] = STATUS_UNAVAILABLE
+        result["error"] = "tns html 403 cooldown active"
+        return result
     url = f"{tns_object_base}/{clean}"
     html = ""
     try:
@@ -522,6 +531,16 @@ def fetch_tns_photometry(
         if e.code == 404:
             result["status"] = STATUS_EMPTY
             result["error"] = "tns object 404"
+            return result
+        if e.code == 403 and not custom_obj_base:
+            _TNS_HTML_FORBIDDEN_UNTIL = time.time() + _TNS_HTML_FORBIDDEN_COOLDOWN_S
+            result["status"] = STATUS_UNAVAILABLE
+            result["error"] = "HTTP 403 (cooldown engaged)"
+            logger.warning(
+                "TNS HTML returned HTTP 403 for %s; pausing unauthenticated TNS HTML scraping for %.0fs.",
+                clean,
+                _TNS_HTML_FORBIDDEN_COOLDOWN_S,
+            )
             return result
         if e.code == 429:
             result["status"] = STATUS_UNAVAILABLE

@@ -711,62 +711,111 @@ def _pull_recent_body(days: int = 40) -> int:
     disc_days = max(7, gap_days)
     max_pages = max(1, int(os.environ.get("SNE_TNS_MAX_PAGES", "10")))
 
-    with provider_quota.recent_ingest_priority():
-        fast_classified = fetch_classified(days=catchup_days, max_pages=1)
-        try:
-            fast_discoveries = fetch_recent_discoveries(days=disc_days, max_pages=1)
-        except Exception as exc:
-            print(f"[TNS Discovery] fast lane skipped: {exc}", flush=True)
-            fast_discoveries = []
+    # Broker-first discovery: when no TNS Bot API key is configured and no local
+    # test fixture base is set, avoid hammering wis-tns.org/search (which returns
+    # HTTP 403 to cloud IPs) and instead pull from Lasair's crossmatch_tns SQL
+    # mirror (1 single bulk query for up to 500 TNS rows) + Rochester mirror.
+    fixture_base = (os.environ.get("SNE_TNS_SEARCH_BASE") or "").strip()
+    has_tns_key = bool((os.environ.get("SNE_TNS_API_KEY") or os.environ.get("TNS_API_KEY") or "").strip())
+    force_tns_scrape = (os.environ.get("SNE_FORCE_TNS_SCRAPE") or "").strip().lower() in ("1", "true", "yes")
+    broker_first = (not fixture_base) and (not has_tns_key) and (not force_tns_scrape)
 
-        fast_items = list(fast_classified)
-        fast_known = {(i.get("Name") or "").strip() for i in fast_items}
-        for d in fast_discoveries:
-            key = (d.get("Name") or "").strip()
-            if key and key not in fast_known:
-                fast_items.append(d)
-                fast_known.add(key)
-        fast_written, _ = _rows_to_written(fast_items)
-        if fast_written:
-            _publish(fast_written)
+    fast_classified: list[dict[str, str]] = []
+    fast_discoveries: list[dict[str, str]] = []
+    fast_items: list[dict[str, str]] = []
 
-    # Deep pagination & Rochester fallback run OUTSIDE the global priority lock
-    # so DurableEnrichmentQueue workers keep draining concurrently.
-    if fast_items:
-        _LAST_PULL_DIAG["source"] = "tns"
-        cls_pages = max(max_pages, min(40, catchup_days)) if max_pages > 1 else 1
-        disc_pages = max(min(5, max_pages), min(30, disc_days * 2)) if max_pages > 1 else 1
-        items = fetch_classified(days=catchup_days, max_pages=cls_pages) if max_pages > 1 else fast_classified
+    if broker_first:
+        with provider_quota.recent_ingest_priority():
+            lasair_rows: list[dict[str, str]] = []
+            try:
+                from ingest.broker_feeds import fetch_lasair_tns_recent
+                lasair_rows = fetch_lasair_tns_recent(days=catchup_days, limit=500)
+                if lasair_rows:
+                    print(f"[Broker Recent] Lasair crossmatch_tns returned {len(lasair_rows)} rows (0 TNS calls)", flush=True)
+            except Exception as exc:
+                print(f"[Broker Recent] Lasair crossmatch_tns skipped: {exc}", flush=True)
+            fast_items = list(lasair_rows)
+            fast_written, _ = _rows_to_written(fast_items)
+            if fast_written:
+                _publish(fast_written)
 
-        # Second lane: recent discoveries regardless of classification, so objects
-        # found in the last few days are not invisible while waiting for a report.
-        try:
-            discoveries = fetch_recent_discoveries(days=disc_days, max_pages=disc_pages) if max_pages > 1 else fast_discoveries
-        except Exception as exc:
-            print(f"[TNS Discovery] lane skipped: {exc}", flush=True)
-            discoveries = fast_discoveries
+        items = list(fast_items)
         known = {(i.get("Name") or "").strip() for i in items}
-        for d in discoveries:
-            key = (d.get("Name") or "").strip()
-            if key and key not in known:
-                items.append(d)
-                known.add(key)
-        _LAST_PULL_DIAG["rows_tns"] = len(items)
-        print(f"[TNS Recent] {len(items)} rows total ({len(discoveries)} discovery lane, window={catchup_days}d)", flush=True)
-    else:
-        items = []
-        fixture_base = (os.environ.get("SNE_TNS_SEARCH_BASE") or "").strip()
         disable_fb = (os.environ.get("SNE_DISABLE_ROCHESTER_FALLBACK") or "").strip().lower() in ("1", "true", "yes")
-        if not fixture_base and not disable_fb:
-            print(
-                f"[TNS Recent] TNS returned 0 rows (err={_LAST_PULL_DIAG.get('tns_error')}); "
-                f"trying Rochester Astronomy TNS mirror fallback (window={catchup_days}d)...",
-                flush=True,
-            )
-            items = fetch_rochester_fallback(days=catchup_days, max_rows=5000)
-            _LAST_PULL_DIAG["rows_fallback"] = len(items)
-            if items:
-                _LAST_PULL_DIAG["source"] = "rochester_fallback"
+        rochester_rows: list[dict[str, str]] = []
+        if not disable_fb:
+            try:
+                rochester_rows = fetch_rochester_fallback(days=catchup_days, max_rows=5000)
+            except Exception as exc:
+                _LAST_PULL_DIAG["fallback_error"] = str(exc)
+        for r_item in rochester_rows:
+            key = (r_item.get("Name") or "").strip()
+            if key and key not in known:
+                items.append(r_item)
+                known.add(key)
+        _LAST_PULL_DIAG["rows_fallback"] = len(rochester_rows)
+        if fast_items and rochester_rows:
+            _LAST_PULL_DIAG["source"] = "lasair_tns+rochester"
+        elif fast_items:
+            _LAST_PULL_DIAG["source"] = "lasair_tns"
+        elif rochester_rows:
+            _LAST_PULL_DIAG["source"] = "rochester_fallback"
+    else:
+        with provider_quota.recent_ingest_priority():
+            fast_classified = fetch_classified(days=catchup_days, max_pages=1)
+            try:
+                fast_discoveries = fetch_recent_discoveries(days=disc_days, max_pages=1)
+            except Exception as exc:
+                print(f"[TNS Discovery] fast lane skipped: {exc}", flush=True)
+                fast_discoveries = []
+
+            fast_items = list(fast_classified)
+            fast_known = {(i.get("Name") or "").strip() for i in fast_items}
+            for d in fast_discoveries:
+                key = (d.get("Name") or "").strip()
+                if key and key not in fast_known:
+                    fast_items.append(d)
+                    fast_known.add(key)
+            fast_written, _ = _rows_to_written(fast_items)
+            if fast_written:
+                _publish(fast_written)
+
+        # Deep pagination & Rochester fallback run OUTSIDE the global priority lock
+        # so DurableEnrichmentQueue workers keep draining concurrently.
+        if fast_items:
+            _LAST_PULL_DIAG["source"] = "tns"
+            cls_pages = max(max_pages, min(40, catchup_days)) if max_pages > 1 else 1
+            disc_pages = max(min(5, max_pages), min(30, disc_days * 2)) if max_pages > 1 else 1
+            items = fetch_classified(days=catchup_days, max_pages=cls_pages) if max_pages > 1 else fast_classified
+
+            # Second lane: recent discoveries regardless of classification, so objects
+            # found in the last few days are not invisible while waiting for a report.
+            try:
+                discoveries = fetch_recent_discoveries(days=disc_days, max_pages=disc_pages) if max_pages > 1 else fast_discoveries
+            except Exception as exc:
+                print(f"[TNS Discovery] lane skipped: {exc}", flush=True)
+                discoveries = fast_discoveries
+            known = {(i.get("Name") or "").strip() for i in items}
+            for d in discoveries:
+                key = (d.get("Name") or "").strip()
+                if key and key not in known:
+                    items.append(d)
+                    known.add(key)
+            _LAST_PULL_DIAG["rows_tns"] = len(items)
+            print(f"[TNS Recent] {len(items)} rows total ({len(discoveries)} discovery lane, window={catchup_days}d)", flush=True)
+        else:
+            items = []
+            disable_fb = (os.environ.get("SNE_DISABLE_ROCHESTER_FALLBACK") or "").strip().lower() in ("1", "true", "yes")
+            if not fixture_base and not disable_fb:
+                print(
+                    f"[TNS Recent] TNS returned 0 rows (err={_LAST_PULL_DIAG.get('tns_error')}); "
+                    f"trying Rochester Astronomy TNS mirror fallback (window={catchup_days}d)...",
+                    flush=True,
+                )
+                items = fetch_rochester_fallback(days=catchup_days, max_rows=5000)
+                _LAST_PULL_DIAG["rows_fallback"] = len(items)
+                if items:
+                    _LAST_PULL_DIAG["source"] = "rochester_fallback"
 
     written, pending = _rows_to_written(items)
     _publish(written)

@@ -6240,7 +6240,7 @@ def _deployed_revision() -> str:
         "GIT_SHA",
     ):
         rev = (os.environ.get(env_key) or "").strip()
-        if rev and rev.lower() != "unknown":
+        if rev and rev.lower() not in ("unknown", "undefined", "null", "none"):
             _DEPLOYED_REVISION = rev[:12]
             return _DEPLOYED_REVISION
 

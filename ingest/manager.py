@@ -569,53 +569,73 @@ def enrich_event(
                 disc_date = rows[0].get("discoverydate", "")
                 year = int(disc_date[:4]) if disc_date[:4].isdigit() else 2026
             else:
-                from ingest.tns_photometry import fetch_tns_photometry
-                from ingest.coordinates import ra_dec_to_deg
+                # Prefer Lasair's crossmatch_tns mirror before scraping wis-tns.org HTML
+                # so cloud IPs don't hammer TNS when no TNS bot key is configured.
+                lasair_row = None
+                try:
+                    from ingest.broker_feeds import fetch_lasair_tns_object
+                    from ingest.pull_recent import _row as _pull_row
 
-                cov = fetch_tns_photometry(bare_name, use_cache=False)
-                if cov.get("status") not in ("ok", "empty"):
-                    print(
-                        f"Error: Could not find '{object_name}' in TNS ZIP or object page "
-                        f"(status={cov.get('status')} err={cov.get('error')}).",
-                        flush=True,
+                    lasair_raw = fetch_lasair_tns_object(bare_name)
+                    if lasair_raw:
+                        lasair_row = _pull_row(lasair_raw)
+                except Exception:
+                    lasair_row = None
+
+                if lasair_row is not None:
+                    cname, event_data = build_event_dict(
+                        lasair_row, enrich_alerce=False, enrich_wiserep=False, enrich_tns_spectra=False
                     )
-                    return False
-                header = cov.get("header") or {}
-                prefix = "AT" if clean_name.startswith("AT") else (
-                    "SN" if clean_name.startswith("SN") else "AT"
-                )
-                ra_sex = header.get("ra_sexagesimal", "")
-                dec_sex = header.get("dec_sexagesimal", "")
-                ra_deg = dec_deg = None
-                if ra_sex and dec_sex:
-                    try:
-                        ra_deg, dec_deg = ra_dec_to_deg(ra_sex, dec_sex)
-                    except Exception:
-                        ra_deg = dec_deg = None
-                sparse = {
-                    "name_prefix": prefix,
-                    "name": bare_name,
-                    "ra": f"{ra_deg:.8f}" if ra_deg is not None else "",
-                    "declination": f"{dec_deg:.8f}" if dec_deg is not None else "",
-                    "type": "",
-                    "redshift": "",
-                    "reporters": "",
-                    "reporting_group": "",
-                    "internal_names": header.get("internal_names") or cov.get("ztf_oid") or "",
-                    "Discovery_ADS_bibcode": "",
-                    "discoverydate": header.get("discoverydate") or "",
-                    "discoverymag": header.get("discoverymag") or "",
-                    "filter": header.get("filter") or "",
-                }
-                cname, event_data = build_event_dict(
-                    sparse,
-                    enrich_alerce=False,
-                    enrich_wiserep=False,
-                    enrich_tns_spectra=False,
-                    tns_photometry_result=cov,
-                )
-                disc_date = sparse.get("discoverydate") or ""
-                year = int(disc_date[:4]) if disc_date[:4].isdigit() else 2026
+                    disc_date = lasair_row.get("discoverydate", "")
+                    year = int(disc_date[:4]) if disc_date[:4].isdigit() else 2026
+                else:
+                    from ingest.tns_photometry import fetch_tns_photometry
+                    from ingest.coordinates import ra_dec_to_deg
+
+                    cov = fetch_tns_photometry(bare_name, use_cache=False)
+                    if cov.get("status") not in ("ok", "empty"):
+                        print(
+                            f"Error: Could not find '{object_name}' in TNS ZIP, Lasair, or TNS object page "
+                            f"(status={cov.get('status')} err={cov.get('error')}).",
+                            flush=True,
+                        )
+                        return False
+                    header = cov.get("header") or {}
+                    prefix = "AT" if clean_name.startswith("AT") else (
+                        "SN" if clean_name.startswith("SN") else "AT"
+                    )
+                    ra_sex = header.get("ra_sexagesimal", "")
+                    dec_sex = header.get("dec_sexagesimal", "")
+                    ra_deg = dec_deg = None
+                    if ra_sex and dec_sex:
+                        try:
+                            ra_deg, dec_deg = ra_dec_to_deg(ra_sex, dec_sex)
+                        except Exception:
+                            ra_deg = dec_deg = None
+                    sparse = {
+                        "name_prefix": prefix,
+                        "name": bare_name,
+                        "ra": f"{ra_deg:.8f}" if ra_deg is not None else "",
+                        "declination": f"{dec_deg:.8f}" if dec_deg is not None else "",
+                        "type": "",
+                        "redshift": "",
+                        "reporters": "",
+                        "reporting_group": "",
+                        "internal_names": header.get("internal_names") or cov.get("ztf_oid") or "",
+                        "Discovery_ADS_bibcode": "",
+                        "discoverydate": header.get("discoverydate") or "",
+                        "discoverymag": header.get("discoverymag") or "",
+                        "filter": header.get("filter") or "",
+                    }
+                    cname, event_data = build_event_dict(
+                        sparse,
+                        enrich_alerce=False,
+                        enrich_wiserep=False,
+                        enrich_tns_spectra=False,
+                        tns_photometry_result=cov,
+                    )
+                    disc_date = sparse.get("discoverydate") or ""
+                    year = int(disc_date[:4]) if disc_date[:4].isdigit() else 2026
             dest_folder = get_target_repo_folder(year)
             dest_folder.mkdir(parents=True, exist_ok=True)
             file_path = dest_folder / f"{cname}.json"

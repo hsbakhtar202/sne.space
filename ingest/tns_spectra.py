@@ -90,6 +90,10 @@ def _abs_tns_url(raw_url: str) -> str:
     return ""
 
 
+_TNS_SPEC_HTML_FORBIDDEN_UNTIL: float = 0.0
+_TNS_SPEC_HTML_FORBIDDEN_COOLDOWN_S: float = 1800.0
+
+
 def _fetch_tns_api_spectra(clean_name: str, timeout: int) -> Optional[List[Dict[str, Any]]]:
     """Fetch structured spectra metadata via authenticated TNS API when credentials exist."""
     api_key = (os.environ.get("SNE_TNS_API_KEY") or os.environ.get("TNS_API_KEY") or "").strip()
@@ -100,15 +104,15 @@ def _fetch_tns_api_spectra(clean_name: str, timeout: int) -> Optional[List[Dict[
 
     api_base = (os.environ.get("SNE_TNS_API_BASE") or "https://www.wis-tns.org/api/get").rstrip("/")
     url = f"{api_base}/object"
-    markers = []
+    marker: Dict[str, Any] = {"type": "bot"}
     if bot_id:
-        markers.append(f'tns_id="{bot_id}"')
+        marker["tns_id"] = int(bot_id) if bot_id.isdigit() else bot_id
     if bot_name:
-        markers.append(f'tns_name="{bot_name}"')
-    markers.append(f'api_key="{api_key}"')
+        marker["name"] = bot_name
     headers = {
         "Accept": "application/json",
-        "User-Agent": f'tns_marker {{{"; ".join(markers)}}}',
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "tns_marker" + json.dumps(marker, separators=(",", ":")),
     }
     payload = json.dumps({"objname": clean_name, "photometry": "0", "spectra": "1"})
     body = urllib.parse.urlencode({"api_key": api_key, "data": payload}).encode("utf-8")
@@ -286,7 +290,11 @@ def search_tns_spectra(
             logger.debug(f"Failed to cache TNS API spectra metadata for {clean_name}: {e}")
         return api_results
 
-    tns_object_base = (os.environ.get("SNE_TNS_OBJECT_BASE") or "https://www.wis-tns.org/object").rstrip("/")
+    global _TNS_SPEC_HTML_FORBIDDEN_UNTIL
+    custom_obj_base = (os.environ.get("SNE_TNS_OBJECT_BASE") or "").strip()
+    tns_object_base = (custom_obj_base or "https://www.wis-tns.org/object").rstrip("/")
+    if not custom_obj_base and time.time() < _TNS_SPEC_HTML_FORBIDDEN_UNTIL:
+        return []
     url = f"{tns_object_base}/{clean_name}"
     headers = {"User-Agent": TNS_USER_AGENT, "Accept": "text/html,application/xhtml+xml"}
     req = urllib.request.Request(url, headers=headers)
@@ -318,6 +326,12 @@ def search_tns_spectra(
                 continue
             elif e.code == 404:
                 logger.debug(f"TNS object {clean_name} not found (404).")
+                return []
+            elif e.code == 403 and not custom_obj_base:
+                _TNS_SPEC_HTML_FORBIDDEN_UNTIL = time.time() + _TNS_SPEC_HTML_FORBIDDEN_COOLDOWN_S
+                logger.warning(
+                    f"TNS HTML spectra returned HTTP 403 for {clean_name}; pausing unauthenticated TNS HTML scraping for {_TNS_SPEC_HTML_FORBIDDEN_COOLDOWN_S:.0f}s."
+                )
                 return []
             else:
                 logger.warning(f"TNS HTTP error for {clean_name}: {e}")
