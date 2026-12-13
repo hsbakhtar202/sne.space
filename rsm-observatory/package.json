@@ -1,7 +1,7 @@
 {
   "name": "sne-rsm-observatory",
   "version": "1.0.0",
-  "description": "PostgreSQL 16 + Vendored RSM L2 Time-Series Transient Trajectory & Early-SN Forecasting Observatory for sne.space",
+  "description": "PostgreSQL 16 + Vendored RSM L2 Tri-Temporal Historical Discovery & Replay Observatory for sne.space",
   "type": "module",
   "private": true,
   "scripts": {

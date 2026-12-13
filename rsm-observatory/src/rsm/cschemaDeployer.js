@@ -2,32 +2,47 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { composeObservatoryCschema } from '../../schema/transient_observatory_l2_v1.spec.js';
+import { composeObservatoryCschemaV2 } from '../../schema/transient_observatory_l2_v2.spec.js';
 
 const require = createRequire(import.meta.url);
 const CschemaPopulatorService = require('../../vendor/rsm/all-in-one-dev/multi/services/cschema-populator.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SCHEMA_ARTIFACT_PATH = path.resolve(__dirname, '../../schema/transient_observatory_l2_v1.cschema');
+const SCHEMA_ARTIFACT_PATH = path.resolve(__dirname, '../../schema/transient_observatory_l2_v2.cschema');
 
 export const EXPECTED_CYCLO_NAMES = Object.freeze([
-  'CYCLO_TARGET_REGISTRATION',
-  'CYCLO_SURVEY_EPOCH_INGEST',
-  'CYCLO_STATE_CAPTURE',
-  'CYCLO_CLASSIFICATION_RECORDING',
+  'CYCLO_TARGET_IDENTITY_RESOLUTION',
+  'CYCLO_IDENTITY_MERGE_CONTROL',
+  'CYCLO_BULK_ARCHIVE_IMPORT',
+  'CYCLO_CONTINUOUS_OBSERVE',
   'CYCLO_INGEST_RECOVERY',
 ]);
 
+export const EXPECTED_L2_ELEMENTUMS = Object.freeze([
+  'ObservationSource',
+  'TransientTarget',
+  'TargetAlias',
+  'PhotometricObservation',
+  'SpectroscopicObservation',
+  'NonDetection',
+  'Classification',
+  'HostAssociation',
+  'ObservationCoverage',
+  'SurveyIngestAttempt',
+  'IdentityMergeEvent',
+]);
+
 export async function deployObservatoryL2(adminPool, schemaName, { writeArtifact = false } = {}) {
-  const composedCschema = composeObservatoryCschema();
+  const composedCschema = composeObservatoryCschemaV2();
   if (writeArtifact) {
     await fs.writeFile(SCHEMA_ARTIFACT_PATH, composedCschema, 'utf8');
   }
 
   const preCheck = await adminPool.query(
-    `SELECT COUNT(*)::int AS cnt FROM "${schemaName}".cyclo WHERE name LIKE 'Workflow: CYCLO_%' OR name LIKE 'CYCLO_%'`
+    `SELECT COUNT(*)::int AS cnt FROM "${schemaName}".cyclo WHERE name = ANY($1::text[])`,
+    [EXPECTED_CYCLO_NAMES]
   );
-  if (preCheck.rows[0].cnt >= 5) {
+  if (preCheck.rows[0].cnt >= EXPECTED_CYCLO_NAMES.length) {
     return loadSchemaMetadata(adminPool, schemaName);
   }
 
@@ -47,7 +62,7 @@ export async function deployObservatoryL2(adminPool, schemaName, { writeArtifact
 
   const result = await populator.run();
   if (!result || !result.success) {
-    throw new Error(`Observatory L2 CSchema deployment failed: ${JSON.stringify(result)}`);
+    throw new Error(`Observatory L2 v2 CSchema deployment failed: ${JSON.stringify(result)}`);
   }
 
   await adminPool.query(
@@ -57,6 +72,11 @@ export async function deployObservatoryL2(adminPool, schemaName, { writeArtifact
   );
 
   const meta = await loadSchemaMetadata(adminPool, schemaName);
+  for (const elem of EXPECTED_L2_ELEMENTUMS) {
+    if (!meta.elementumsByName.has(elem)) {
+      throw new Error(`Expected L2 Elementum ${elem} was not populated into ${schemaName}`);
+    }
+  }
   for (const name of EXPECTED_CYCLO_NAMES) {
     if (!meta.cyclosByName.has(name)) {
       throw new Error(`Expected native Cyclo ${name} was not populated into ${schemaName}`);

@@ -1,0 +1,334 @@
+# Elementum Dictionary
+# W - FormTemplate
+# U - LineCode
+# b - ValueCapture
+# X - RuleEngine
+# a - Calculation
+# Z - CaptureRecord
+# f - ArtifactBundle
+# g - ImmutableEntry
+# I - Entity
+# J - Person
+# V - ObservationSource
+# T - TransientTarget
+# A - TargetAlias
+# M - IdentityMergeEvent
+# Q - SurveyIngestAttempt
+# P - PhotometricObservation
+# N - NonDetection
+# O - SpectroscopicObservation
+# C - Classification
+# H - HostAssociation
+# K - ObservationCoverage
+
+# Property Dictionary
+# ↘(s)! - form_code
+# ❥(s')! - template_schema_json
+# ☭(s)! - version_tag
+# ✳(s)! - description
+# ⁼(s)! - role_type
+# у(f) - value_numeric
+# ✴(s')! - value_source_flag
+# ☛(s) - value_text
+# ☉(s')! - logic_json
+# ☣(s)! - rule_name
+# н(s')! - input_snapshot_json
+# ב(s') - output_result_json
+# ж(s') - external_ref_id
+# ☪(d)! - issue_date
+# ⒄(s)! - status
+# ✻(s')! - context_code
+# ❤(f)! - numeric_value
+# n1(s)! - name
+# n2(s) - entity_type
+# n3(s) - email
+# n4(s) - status
+# p1(s)! - source_code
+# p2(i)! - config_version
+# p3(s)! - display_name
+# p4(s)! - survey_class
+# p5(s) - instrument
+# p6(s)! - base_url
+# p7(i)! - rate_limit_requests
+# p8(i)! - rate_limit_window_sec
+# p9(s)! - status
+# p10(s)! - object_id
+# p11(s)! - canonical_object_id
+# p12(f)! - ra_deg
+# p13(f)! - dec_deg
+# p14(f) - discovery_mjd
+# p15(s)! - identity_status
+# p16(s) - step_marker
+# p17(s)! - alias_namespace
+# p18(s)! - alias_value
+# p19(s)! - normalized_alias
+# p20(s)! - evidence_type
+# p21(s) - observed_at_iso
+# p22(s) - published_at_iso
+# p23(s)! - published_at_status
+# p24(s)! - ingested_at_iso
+# p25(s)! - payload_sha256
+# p26(s)! - merge_id
+# p27(s)! - source_object_id
+# p28(s)! - target_object_id
+# p29(s)! - reason
+# p30(s)! - merge_status
+# p31(s) - revert_reason
+# p32(s)! - attempt_key
+# p33(s)! - idempotency_key
+# p34(s)! - ingest_mode
+# p35(i) - records_added
+# p36(s) - payload_sha256
+# p37(s) - error_detail
+# p38(s)! - dedupe_key
+# p39(f)! - observed_mjd
+# p40(s)! - observed_at_iso
+# p41(s)! - survey
+# p42(s)! - band
+# p43(f) - mag
+# p44(f) - mag_err
+# p45(f) - flux_ujy
+# p46(b)! - is_forced_phot
+# p47(s)! - raw_json
+# p48(f)! - limit_mag
+# p49(f) - observed_mjd
+# p50(s) - filename
+# p51(i)! - n_points
+# p52(s)! - claimed_class
+# p53(s)! - classification_kind
+# p54(s)! - classifier_name
+# p55(f) - probability
+# p56(f) - redshift
+# p57(s) - host_name
+# p58(f) - angular_sep_arcsec
+# p59(f) - physical_sep_kpc
+# p60(f) - host_redshift
+# p61(f) - direct_dist_mpc
+# p62(s) - sherlock_class
+# p63(s)! - coverage_key
+# p64(s) - window_start_iso
+# p65(s) - window_end_iso
+# p66(i)! - targets_seen
+# p67(i)! - records_ingested
+# p68(i)! - duplicates_skipped
+# p69(i)! - conflicts_detected
+# p70(b)! - gap_detected
+# p71(s) - gap_reason
+
+# Source Dictionary
+# S1 - System
+# S2 - ObservatorySpec
+# S3 - ObservatoryRuntime
+
+# Role Dictionary
+# 1 - ObservatoryOperator
+
+# Elementums
+# FormTemplate (STRUCTURAL - form structure definitions)
+W;,S1
+{ZU;;}{rr}
+↘(s)! ❥(s')! ☭(s)!
+,
+
+# LineCode (STRUCTURAL - field type definitions)
+U;,S1
+{b;;}{r}
+✳(s)! ⁼(s)!
+,
+
+# ValueCapture (COMPOSITE - captured field values)
+b/,S1
+{;UZ;}{rr}
+у(f) ✴(s')! ☛(s)
+,
+
+# RuleEngine (STRUCTURAL - executable logic/formulas)
+X;,S1
+{a;;}{r}
+☉(s')! ☣(s)! ☭(s)!
+,
+
+# Calculation (COMPOSITE - computation execution records)
+a/,S1
+{;XZ;}{rr}
+н(s')! ב(s')
+,
+
+# CaptureRecord (COMPOSITE - structured captured records)
+Z/,S1
+{ab;W;}{rrr}
+ж(s') ☪(d)! ⒄(s)!
+,
+
+# ArtifactBundle (COMPOSITE - grouped supporting artifacts)
+f/,S1
+{g;;}{c}
+✳(s)
+,
+
+# ImmutableEntry (COMPOSITE - append-only immutable records)
+g/,S1
+{;f;}{c}
+✻(s')! ❤(f)!
+,
+
+I;,S2
+{J;;}{r}
+n1(s)! n2(s) n4(s)
+,
+
+J;,S2
+{;I;}{r}
+n1(s)! n3(s)
+,
+V;,S2
+{;;}{}
+p1(s)! p2(i)! p3(s)! p4(s)! p5(s) p6(s)! p7(i)! p8(i)! p9(s)!
+,
+T;,S3
+{;;}{}
+p10(s)! p11(s)! p3(s)! p12(f)! p13(f)! p14(f) p15(s)! p16(s)
+,
+A;,S3
+{;;}{}
+p17(s)! p18(s)! p19(s)! p20(s)! p21(s) p22(s) p23(s)! p24(s)! p25(s)! p9(s)!
+,
+M;,S3
+{;;}{}
+p26(s)! p27(s)! p28(s)! p20(s)! p1(s)! p29(s)! p30(s)! p31(s) p16(s)
+,
+Q;,S3
+{;;}{}
+p32(s)! p33(s)! p1(s)! p34(s)! p9(s)! p35(i) p36(s) p37(s) p16(s)
+,
+P;,S3
+{;;}{}
+p38(s)! p39(f)! p40(s)! p22(s) p23(s)! p24(s)! p41(s)! p42(s)! p43(f) p44(f) p45(f) p46(b)! p47(s)! p25(s)! p9(s)!
+,
+N;,S3
+{;;}{}
+p38(s)! p39(f)! p40(s)! p22(s) p23(s)! p24(s)! p41(s)! p42(s)! p48(f)! p47(s)! p25(s)! p9(s)!
+,
+O;,S3
+{;;}{}
+p38(s)! p49(f) p21(s) p22(s) p23(s)! p24(s)! p5(s) p50(s) p51(i)! p25(s)! p9(s)!
+,
+C;,S3
+{;;}{}
+p38(s)! p52(s)! p53(s)! p54(s)! p55(f) p56(f) p21(s) p22(s) p23(s)! p24(s)! p25(s)! p9(s)!
+,
+H;,S3
+{;;}{}
+p38(s)! p57(s) p58(f) p59(f) p60(f) p61(f) p62(s) p22(s) p23(s)! p24(s)! p25(s)! p9(s)!
+,
+K;,S3
+{;;}{}
+p63(s)! p41(s)! p64(s) p65(s) p66(i)! p67(i)! p68(i)! p69(i)! p70(b)! p71(s) p9(s)!
+,
+
+# Property Mappings
+
+# Predicates and Validations
+(V:V,p4,=,ARCHIVE_CATALOG,"survey_class must be one of: ARCHIVE_CATALOG, CATALOG_API, ZTF_BROKER, LSST_BROKER, FORCED_PHOT, SPECTROSCOPY, LITERATURE")
+(V:V,p4,=,CATALOG_API,"survey_class must be one of: ARCHIVE_CATALOG, CATALOG_API, ZTF_BROKER, LSST_BROKER, FORCED_PHOT, SPECTROSCOPY, LITERATURE")
+(V:V,p4,=,ZTF_BROKER,"survey_class must be one of: ARCHIVE_CATALOG, CATALOG_API, ZTF_BROKER, LSST_BROKER, FORCED_PHOT, SPECTROSCOPY, LITERATURE")
+(V:V,p4,=,LSST_BROKER,"survey_class must be one of: ARCHIVE_CATALOG, CATALOG_API, ZTF_BROKER, LSST_BROKER, FORCED_PHOT, SPECTROSCOPY, LITERATURE")
+(V:V,p4,=,FORCED_PHOT,"survey_class must be one of: ARCHIVE_CATALOG, CATALOG_API, ZTF_BROKER, LSST_BROKER, FORCED_PHOT, SPECTROSCOPY, LITERATURE")
+(V:V,p4,=,SPECTROSCOPY,"survey_class must be one of: ARCHIVE_CATALOG, CATALOG_API, ZTF_BROKER, LSST_BROKER, FORCED_PHOT, SPECTROSCOPY, LITERATURE")
+(V:V,p4,=,LITERATURE,"survey_class must be one of: ARCHIVE_CATALOG, CATALOG_API, ZTF_BROKER, LSST_BROKER, FORCED_PHOT, SPECTROSCOPY, LITERATURE")
+(V:V,p9,=,DRAFT,"status must be one of: DRAFT, ACTIVE, DEPRECATED, DISABLED, FINALIZED")
+(V:V,p9,=,ACTIVE,"status must be one of: DRAFT, ACTIVE, DEPRECATED, DISABLED, FINALIZED")
+(V:V,p9,=,DEPRECATED,"status must be one of: DRAFT, ACTIVE, DEPRECATED, DISABLED, FINALIZED")
+(V:V,p9,=,DISABLED,"status must be one of: DRAFT, ACTIVE, DEPRECATED, DISABLED, FINALIZED")
+(V:V,p9,=,FINALIZED,"status must be one of: DRAFT, ACTIVE, DEPRECATED, DISABLED, FINALIZED")
+(V:T,p15,=,ACTIVE,"identity_status must be one of: ACTIVE, MERGED, SPLIT")
+(V:T,p15,=,MERGED,"identity_status must be one of: ACTIVE, MERGED, SPLIT")
+(V:T,p15,=,SPLIT,"identity_status must be one of: ACTIVE, MERGED, SPLIT")
+(V:A,p20,=,DIRECT_IDENTIFIER,"evidence_type must be one of: DIRECT_IDENTIFIER, SOURCE_CROSSMATCH, CATALOG_ALIAS, OPERATOR_ASSERTION")
+(V:A,p20,=,SOURCE_CROSSMATCH,"evidence_type must be one of: DIRECT_IDENTIFIER, SOURCE_CROSSMATCH, CATALOG_ALIAS, OPERATOR_ASSERTION")
+(V:A,p20,=,CATALOG_ALIAS,"evidence_type must be one of: DIRECT_IDENTIFIER, SOURCE_CROSSMATCH, CATALOG_ALIAS, OPERATOR_ASSERTION")
+(V:A,p20,=,OPERATOR_ASSERTION,"evidence_type must be one of: DIRECT_IDENTIFIER, SOURCE_CROSSMATCH, CATALOG_ALIAS, OPERATOR_ASSERTION")
+(V:A,p23,=,KNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:A,p23,=,UNKNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:A,p9,=,DRAFT,"status must be one of: DRAFT, FINALIZED")
+(V:A,p9,=,FINALIZED,"status must be one of: DRAFT, FINALIZED")
+(V:M,p20,=,SOURCE_CROSSMATCH,"evidence_type must be one of: SOURCE_CROSSMATCH, SHARED_ALIAS, OPERATOR_MERGE")
+(V:M,p20,=,SHARED_ALIAS,"evidence_type must be one of: SOURCE_CROSSMATCH, SHARED_ALIAS, OPERATOR_MERGE")
+(V:M,p20,=,OPERATOR_MERGE,"evidence_type must be one of: SOURCE_CROSSMATCH, SHARED_ALIAS, OPERATOR_MERGE")
+(V:M,p30,=,ACTIVE,"merge_status must be one of: ACTIVE, REVERTED")
+(V:M,p30,=,REVERTED,"merge_status must be one of: ACTIVE, REVERTED")
+(V:Q,p34,=,LIVE,"ingest_mode must be one of: LIVE, HISTORICAL_BULK, BACKFILL")
+(V:Q,p34,=,HISTORICAL_BULK,"ingest_mode must be one of: LIVE, HISTORICAL_BULK, BACKFILL")
+(V:Q,p34,=,BACKFILL,"ingest_mode must be one of: LIVE, HISTORICAL_BULK, BACKFILL")
+(V:Q,p9,=,AUTHORIZED,"status must be one of: AUTHORIZED, IN_PROGRESS, INGESTED, RECOVERY_REQUIRED, FAILED")
+(V:Q,p9,=,IN_PROGRESS,"status must be one of: AUTHORIZED, IN_PROGRESS, INGESTED, RECOVERY_REQUIRED, FAILED")
+(V:Q,p9,=,INGESTED,"status must be one of: AUTHORIZED, IN_PROGRESS, INGESTED, RECOVERY_REQUIRED, FAILED")
+(V:Q,p9,=,RECOVERY_REQUIRED,"status must be one of: AUTHORIZED, IN_PROGRESS, INGESTED, RECOVERY_REQUIRED, FAILED")
+(V:Q,p9,=,FAILED,"status must be one of: AUTHORIZED, IN_PROGRESS, INGESTED, RECOVERY_REQUIRED, FAILED")
+(V:P,p23,=,KNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:P,p23,=,UNKNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:P,p9,=,DRAFT,"status must be one of: DRAFT, FINALIZED")
+(V:P,p9,=,FINALIZED,"status must be one of: DRAFT, FINALIZED")
+(V:N,p23,=,KNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:N,p23,=,UNKNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:N,p9,=,DRAFT,"status must be one of: DRAFT, FINALIZED")
+(V:N,p9,=,FINALIZED,"status must be one of: DRAFT, FINALIZED")
+(V:O,p23,=,KNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:O,p23,=,UNKNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:O,p9,=,DRAFT,"status must be one of: DRAFT, FINALIZED")
+(V:O,p9,=,FINALIZED,"status must be one of: DRAFT, FINALIZED")
+(V:C,p53,=,SPECTROSCOPIC,"classification_kind must be one of: SPECTROSCOPIC, PHOTOMETRIC_BROKER, CATALOG_CLAIM, TNS_REPORT, LITERATURE")
+(V:C,p53,=,PHOTOMETRIC_BROKER,"classification_kind must be one of: SPECTROSCOPIC, PHOTOMETRIC_BROKER, CATALOG_CLAIM, TNS_REPORT, LITERATURE")
+(V:C,p53,=,CATALOG_CLAIM,"classification_kind must be one of: SPECTROSCOPIC, PHOTOMETRIC_BROKER, CATALOG_CLAIM, TNS_REPORT, LITERATURE")
+(V:C,p53,=,TNS_REPORT,"classification_kind must be one of: SPECTROSCOPIC, PHOTOMETRIC_BROKER, CATALOG_CLAIM, TNS_REPORT, LITERATURE")
+(V:C,p53,=,LITERATURE,"classification_kind must be one of: SPECTROSCOPIC, PHOTOMETRIC_BROKER, CATALOG_CLAIM, TNS_REPORT, LITERATURE")
+(V:C,p23,=,KNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:C,p23,=,UNKNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:C,p9,=,DRAFT,"status must be one of: DRAFT, FINALIZED")
+(V:C,p9,=,FINALIZED,"status must be one of: DRAFT, FINALIZED")
+(V:H,p23,=,KNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:H,p23,=,UNKNOWN,"published_at_status must be one of: KNOWN, UNKNOWN")
+(V:H,p9,=,DRAFT,"status must be one of: DRAFT, FINALIZED")
+(V:H,p9,=,FINALIZED,"status must be one of: DRAFT, FINALIZED")
+(V:K,p9,=,DRAFT,"status must be one of: DRAFT, FINALIZED")
+(V:K,p9,=,FINALIZED,"status must be one of: DRAFT, FINALIZED")
+
+# Access Grants
+1:I,R,W
+1:J,R,W
+(1[RWAD]V)
+(1[RWAD]T)
+(1[RWAD]A)
+(1[RWAD]M)
+(1[RWAD]Q)
+(1[RWAD]P)
+(1[RWAD]N)
+(1[RWAD]O)
+(1[RWAD]C)
+(1[RWAD]H)
+(1[RWAD]K)
+1:ObservationSource,R,W
+1:TransientTarget,R,W
+1:TargetAlias,R
+1:IdentityMergeEvent,R,W
+1:SurveyIngestAttempt,R,W
+1:PhotometricObservation,R
+1:NonDetection,R
+1:SpectroscopicObservation,R
+1:Classification,R
+1:HostAssociation,R
+1:ObservationCoverage,R
+
+# Webhooks
+
+# Cyclo Workflows
+# Workflow: CYCLO_TARGET_IDENTITY_RESOLUTION
+([<I.n1>(v:{"step":"MintPersistentObjectId"})<T.p16>],[<T.p10>(i:{"step":"AttachSourceBackedAliases"})<A.p19>],[<T.p15>(n:{"step":"ActivateCanonicalIdentity"})<T.p16>])
+# Workflow: CYCLO_IDENTITY_MERGE_CONTROL
+([<T.p10>(v:{"step":"ValidateIdentityMergeEvidence"})<M.p16>],[<M.p26>(t:{"step":"ApplyOrRevertCanonicalPointer"})<T.p16>],[<M.p30>(n:{"step":"CommitReversibleMergeAudit"})<M.p16>])
+# Workflow: CYCLO_BULK_ARCHIVE_IMPORT
+([<V.p1>(v:{"step":"AuthorizeBulkArchiveImport"})<Q.p16>],[<Q.p33>(t:{"type":"SET","value":"CAPTURED"})<Z.⒄>],[<Z.⒄>(i:{"step":"CommitBulkTriTemporalRecords"})<Q.p16>],[<Q.p32>(v:{"step":"FinalizeObservationCoverage"})<K.p63>])
+# Workflow: CYCLO_CONTINUOUS_OBSERVE
+([<V.p1>(v:{"step":"AuthorizeLiveObservationPoll"})<Q.p16>],[<Q.p33>(t:{"type":"SET","value":"CAPTURED"})<Z.⒄>],[<Z.⒄>(i:{"step":"AppendNewMeasurementsAndDetectConflicts"})<Q.p16>],[<Q.p32>(n:{"step":"RecordCoverageAndGapStatus"})<K.p63>])
+# Workflow: CYCLO_INGEST_RECOVERY
+([<Q.p33>(v:{"step":"DetectFailedOrGappedIngest"})<Q.p16>],[<Q.p37>(i:{"step":"ReconcileUpstreamSourceState"})<Q.p16>],[<Q.p32>(t:{"type":"SET","value":"RECOVERED"})<Q.p16>])

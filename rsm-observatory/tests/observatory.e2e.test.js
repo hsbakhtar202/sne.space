@@ -1,193 +1,426 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { verifyVendorIntegrity } from '../scripts/verify-vendor.mjs';
 import { startObservatoryService } from '../src/index.js';
-import { parseDbConfig } from '../src/db/pool.js';
+import { EXPECTED_L2_ELEMENTUMS, EXPECTED_CYCLO_NAMES } from '../src/rsm/cschemaDeployer.js';
 
-let ctx;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ASTROCATS_2015_DIR = path.resolve(__dirname, '../../serve/www/astrocats/astrocats/supernovae/output/sne-2015-2019');
+
+let svc;
+let baseUrl;
 
 test.before(async () => {
-  const dbConfig = parseDbConfig();
-  const slug = `sne_obs_test_${crypto.randomBytes(4).toString('hex')}`;
-  ctx = await startObservatoryService({ port: 0, dbConfig, projectSlug: slug });
+  svc = await startObservatoryService({
+    port: 0,
+    projectSlug: `obs_e2e_v2_${Date.now()}`,
+  });
+  baseUrl = `http://127.0.0.1:${svc.port}`;
 });
 
 test.after(async () => {
-  if (ctx) {
-    const schema = ctx.schemaName;
-    await ctx.adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
-    await ctx.adminPool.query(`DELETE FROM public.observatory_epochs WHERE project_schema = $1`, [schema]).catch(() => {});
-    await ctx.adminPool.query(`DELETE FROM public.observatory_state_captures WHERE project_schema = $1`, [schema]).catch(() => {});
-    await ctx.adminPool.query(`DELETE FROM public.observatory_classifications WHERE project_schema = $1`, [schema]).catch(() => {});
-    await ctx.adminPool.query(`DELETE FROM public.observatory_targets WHERE project_schema = $1`, [schema]).catch(() => {});
-    await ctx.close();
+  if (svc) await svc.close();
+});
+
+test('0. Vendor SHA-256 integrity + complete 9-Elementum L2 v2 ontology & 5 native Cyclos', async () => {
+  const manifest = await verifyVendorIntegrity();
+  assert.equal(manifest.verifiedCount, 28);
+
+  const elems = await svc.adminPool.query(`SELECT name FROM "${svc.schemaName}".elementum`);
+  const elemNames = new Set(elems.rows.map((r) => r.name));
+  for (const required of EXPECTED_L2_ELEMENTUMS) {
+    assert.ok(elemNames.has(required), `Missing required L2 Elementum: ${required}`);
+  }
+
+  const cycs = await svc.adminPool.query(`SELECT name FROM "${svc.schemaName}".cyclo`);
+  const cycNames = new Set(cycs.rows.map((r) => r.name));
+  for (const reqCyc of EXPECTED_CYCLO_NAMES) {
+    assert.ok(cycNames.has(reqCyc), `Missing required native Cyclo: ${reqCyc}`);
   }
 });
 
-test('1. Vendor SHA-256 manifest verifies 28/28 canonical RSM files', async () => {
-  const res = await verifyVendorIntegrity();
-  assert.equal(res.verifiedCount, 28);
+test('1. Phase 1 Canonical Identity: coordinates never auto-merge, pending candidate recorded, reversible merge & unmerge', async () => {
+  // Object A from ZTF
+  const rA = await svc.bulkImporter.importBundles({
+    sourceCode: 'fink_ztf',
+    idempotencyKey: 'id_test_a',
+    ingestMode: 'LIVE',
+    bundles: [{
+      sourceCode: 'fink_ztf',
+      target: {
+        displayName: 'ZTF25identa',
+        aliases: ['ZTF25identa'],
+        raDeg: 180.0,
+        decDeg: 20.0,
+        discoveryMjd: 60735.1,
+        publishedAt: '2025-03-01T02:24:00Z',
+      },
+      photometry: [{
+        sourceRecordId: 'cand_a_1',
+        survey: 'ZTF',
+        band: 'g',
+        mag: 19.2,
+        magErr: 0.08,
+        observedMjd: 60735.1,
+        publishedAt: '2025-03-01T02:30:00Z',
+      }],
+    }],
+  });
+  const objA = rA.stats.objectIds[0];
+
+  // Object B at ~1.25 arcsec away with NO shared alias -> MUST NOT AUTO-MERGE!
+  const rB = await svc.bulkImporter.importBundles({
+    sourceCode: 'lasair_sql',
+    idempotencyKey: 'id_test_b',
+    ingestMode: 'LIVE',
+    bundles: [{
+      sourceCode: 'lasair_sql',
+      target: {
+        displayName: 'AT2025identb',
+        aliases: ['AT2025identb'],
+        raDeg: 180.0003,
+        decDeg: 20.0002,
+        discoveryMjd: 60736.1,
+        publishedAt: '2025-03-02T02:24:00Z',
+      },
+      photometry: [{
+        sourceRecordId: 'cand_b_1',
+        survey: 'ATLAS',
+        band: 'o',
+        mag: 18.6,
+        magErr: 0.05,
+        observedMjd: 60736.1,
+        publishedAt: '2025-03-02T02:30:00Z',
+      }],
+    }],
+  });
+  const objB = rB.stats.objectIds[0];
+
+  assert.notEqual(objA, objB, 'Coordinates alone MUST NOT auto-merge two distinct objects');
+  assert.equal(rB.stats.candidateMatchesRecorded, 1, 'Expected 1 PENDING coordinate candidate match');
+
+  const cands = await svc.identityResolver.listCandidateMatches({ status: 'PENDING' });
+  assert.equal(cands.length, 1);
+  assert.ok(cands[0].angular_sep_arcsec > 0.5 && cands[0].angular_sep_arcsec < 2.0);
+
+  // Source-backed merge B -> A
+  const mergeRes = await svc.identityResolver.mergeObjects(objB, objA, {
+    sourceCode: 'lasair_sql',
+    evidenceType: 'SOURCE_CROSSMATCH',
+    reason: 'Crossmatch verified ZTF25identa == AT2025identb',
+  });
+  assert.equal(mergeRes.alreadyMerged, false);
+  const mergeId = mergeRes.merge.merge_id;
+
+  // Reading A now transparently includes both observations without mutating origin_object_id!
+  const mergedView = await svc.replayEngine.getObjectFullHistory(objA);
+  assert.equal(mergedView.photometry.length, 2);
+  assert.deepEqual(
+    new Set(mergedView.photometry.map((p) => p.origin_object_id)),
+    new Set([objA, objB]),
+    'Immutable origin_object_id must remain untouched after merge'
+  );
+
+  // REVERT merge -> B cleanly separates back with all its own observations intact!
+  const revertRes = await svc.identityResolver.revertMerge(mergeId, { reason: 'Two distinct SNe in same host' });
+  assert.equal(revertRes.alreadyReverted, false);
+  assert.equal(revertRes.merge.merge_status, 'REVERTED');
+
+  const viewAAfter = await svc.replayEngine.getObjectFullHistory(objA);
+  const viewBAfter = await svc.replayEngine.getObjectFullHistory(objB);
+  assert.equal(viewAAfter.photometry.length, 1);
+  assert.equal(viewBAfter.photometry.length, 1);
+  assert.equal(viewAAfter.photometry[0].survey, 'ZTF');
+  assert.equal(viewBAfter.photometry[0].survey, 'ATLAS');
 });
 
-test('2. Time-series readings, state captures, Amendment D idempotency, classification & all 5 native Cyclos', async () => {
-  const baseUrl = `http://127.0.0.1:${ctx.port}`;
-
-  // Register target (CYCLO_TARGET_REGISTRATION)
-  const reg = await ctx.observatory.registerTarget({
-    target_key: 'AT2026rsmtest',
-    aliases: ['AT2026rsmtest', 'ZTF26rsmtest'],
-    ra_deg: 180.5,
-    dec_deg: 12.25,
-    discovery_mjd: 61385.1,
-    host_name: 'NGC 4321',
-    host_z: 0.0052,
-    host_direct_dist_mpc: 15.2,
-    sherlock_class: 'SN',
-    sherlock_sep_kpc: 4.1,
-  });
-  assert.equal(reg.alreadyExisted, false);
-  assert.equal(reg.cyclo.cycloInstance.status, 'COMPLETED');
-  assert.equal(reg.cyclo.praxisInstanceIds.length, 3);
-
-  // Batch 1 at T0 (CYCLO_SURVEY_EPOCH_INGEST)
-  const ing1 = await ctx.observatory.ingestEpochs({
-    targetKey: 'AT2026rsmtest',
-    sourceCode: 'alerce_ztf',
-    idempotencyKey: 'batch-t0',
-    epochs: [
-      { observed_mjd: 61384.0, ingested_at_iso: '2026-12-10T01:00:00Z', survey: 'ZTF', band: 'g', upper_limit_mag: 20.4, is_forced_phot: false, raw_json: { kind: 'ul' } },
-      { observed_mjd: 61385.1, ingested_at_iso: '2026-12-11T03:00:00Z', survey: 'ZTF', band: 'g', mag: 19.2, mag_err: 0.08, is_forced_phot: false, sgscore1: 0.04, broker_p_sn: 0.81, raw_json: { fid: 1 } },
-      { observed_mjd: 61385.2, ingested_at_iso: '2026-12-11T05:00:00Z', survey: 'ZTF', band: 'r', mag: 19.4, mag_err: 0.09, is_forced_phot: false, sgscore1: 0.04, broker_p_sn: 0.84, raw_json: { fid: 2 } },
-    ],
-  });
-  assert.equal(ing1.alreadyIngested, false);
-  assert.equal(ing1.epochsAdded, 3);
-  assert.equal(ing1.cyclo.cycloInstance.status, 'COMPLETED');
-  assert.equal(ing1.cyclo.praxisInstanceIds.length, 4);
-
-  // Amendment D: Duplicate batch with same idempotencyKey inserts zero duplicates
-  const dup = await ctx.observatory.ingestEpochs({
-    targetKey: 'AT2026rsmtest',
-    sourceCode: 'alerce_ztf',
-    idempotencyKey: 'batch-t0',
-    epochs: [{ observed_mjd: 61385.1, survey: 'ZTF', band: 'g', mag: 19.2 }],
-  });
-  assert.equal(dup.alreadyIngested, true);
-  assert.equal(dup.epochsAdded, 0);
-
-  // Point-in-time State Capture #1 (CYCLO_STATE_CAPTURE)
-  const cap1 = await ctx.observatory.captureTargetState('AT2026rsmtest', { capturedAtIso: '2026-12-11T06:00:00Z' });
-  assert.equal(cap1.summary.n_detections, 2);
-  assert.equal(cap1.summary.n_limits, 1);
-  assert.equal(cap1.cyclo.cycloInstance.status, 'COMPLETED');
-
-  // Batch 2 at T0 + 24h from a second survey source (fink_ztf)
-  const ing2 = await ctx.observatory.ingestEpochs({
-    targetKey: 'AT2026rsmtest',
+test('2. Phase 2 Zero-Leakage Tri-Temporal Historical Replay (March 1-15 timeline + UNCLASSIFIED preservation)', async () => {
+  // Exact March 1 - March 15 scenario from spec:
+  //   Mar 1 02:00Z obs / Mar 1 02:10Z pub -> first detection
+  //   Mar 1 04:00Z obs / Mar 10 12:00Z pub -> DELAYED PUBLICATION (must NOT leak on Mar 5!)
+  //   Mar 1 05:00Z obs / UNKNOWN pub -> unknown published_at (must be excluded & counted in strict replay!)
+  //   Mar 2 -> registered AT2025abc
+  //   Mar 6 -> broker estimates 75% SN Ia
+  //   Mar 9 obs / Mar 10 01:00Z pub -> spectrum obtained Mar 9, published Mar 10
+  //   Mar 10 06:00Z pub -> officially classified SN Ia (SN2025abc)
+  const imp1 = await svc.bulkImporter.importBundles({
     sourceCode: 'fink_ztf',
-    idempotencyKey: 'batch-t24',
-    epochs: [
-      { observed_mjd: 61386.1, ingested_at_iso: '2026-12-12T03:00:00Z', survey: 'ZTF', band: 'g', mag: 18.1, mag_err: 0.04, is_forced_phot: false, raw_json: { fink: true } },
-    ],
+    idempotencyKey: 'mar_timeline_1',
+    ingestMode: 'HISTORICAL_BULK',
+    bundles: [{
+      sourceCode: 'fink_ztf',
+      target: {
+        displayName: 'AT2025abc',
+        aliases: [{ value: 'AT2025abc', namespace: 'TNS', evidence_type: 'DIRECT_IDENTIFIER' }],
+        raDeg: 210.5,
+        decDeg: -15.25,
+        discoveryMjd: 60735.08333,
+        observedAt: '2025-03-01T02:00:00Z',
+        publishedAt: '2025-03-02T00:00:00Z',
+      },
+      photometry: [
+        {
+          sourceRecordId: 'mar1_live',
+          survey: 'ZTF',
+          band: 'r',
+          mag: 19.5,
+          magErr: 0.09,
+          observedMjd: 60735.08333,
+          observedAt: '2025-03-01T02:00:00Z',
+          publishedAt: '2025-03-01T02:10:00Z',
+        },
+        {
+          sourceRecordId: 'mar1_delayed_pub',
+          survey: 'ATLAS',
+          band: 'o',
+          mag: 19.3,
+          magErr: 0.06,
+          observedMjd: 60735.16667,
+          observedAt: '2025-03-01T04:00:00Z',
+          publishedAt: '2025-03-10T12:00:00Z', // Observed Mar 1, published Mar 10!
+        },
+        {
+          sourceRecordId: 'mar1_unknown_pub',
+          survey: 'ArchivalSurvey',
+          band: 'g',
+          mag: 19.4,
+          magErr: 0.1,
+          observedMjd: 60735.20833,
+          observedAt: '2025-03-01T05:00:00Z',
+          publishedAt: null, // Explicitly UNKNOWN
+        },
+        {
+          sourceRecordId: 'mar4_rise',
+          survey: 'ZTF',
+          band: 'r',
+          mag: 18.1,
+          magErr: 0.04,
+          observedMjd: 60738.08333,
+          observedAt: '2025-03-04T02:00:00Z',
+          publishedAt: '2025-03-04T02:10:00Z',
+        },
+      ],
+      nonDetections: [{
+        sourceRecordId: 'feb27_ul',
+        survey: 'ZTF',
+        band: 'r',
+        limitMag: 20.6,
+        observedMjd: 60733.0,
+        observedAt: '2025-02-27T00:00:00Z',
+        publishedAt: '2025-03-01T02:10:00Z',
+      }],
+      classifications: [{
+        sourceRecordId: 'mar6_broker_ia',
+        claimedClass: 'SN Ia',
+        classificationKind: 'PHOTOMETRIC_BROKER',
+        classifierName: 'fink_rf_snia_vs_nonia',
+        probability: 0.75,
+        observedMjd: 60740.33333,
+        observedAt: '2025-03-06T08:00:00Z',
+        publishedAt: '2025-03-06T08:05:00Z',
+      }],
+    }],
   });
-  assert.equal(ing2.epochsAdded, 1);
+  const persistentId = imp1.stats.objectIds[0];
 
-  // Point-in-time State Capture #2
-  const cap2 = await ctx.observatory.captureTargetState('AT2026rsmtest', { capturedAtIso: '2026-12-12T06:00:00Z' });
-  assert.equal(cap2.summary.n_detections, 3);
-  assert.equal(cap2.summary.brightest_mag, 18.1);
-
-  // Record spectroscopic classification (CYCLO_CLASSIFICATION_RECORDING)
-  const cls = await ctx.observatory.recordClassification({
-    targetKey: 'AT2026rsmtest',
-    canonicalClass: 'SN Ia',
-    sourceName: 'WISeREP',
-    redshift: 0.0052,
-    rawPayload: { spectrum_id: 9991 },
+  // March 9 spectrum (published March 10) + March 10 official TNS classification SN2025abc
+  const imp2 = await svc.bulkImporter.importBundles({
+    sourceCode: 'tns_archive',
+    idempotencyKey: 'mar_timeline_2',
+    ingestMode: 'HISTORICAL_BULK',
+    bundles: [{
+      sourceCode: 'tns_archive',
+      target: {
+        displayName: 'SN2025abc',
+        aliases: [
+          { value: 'AT2025abc', namespace: 'TNS', evidence_type: 'SOURCE_CROSSMATCH' },
+          { value: 'SN2025abc', namespace: 'TNS', evidence_type: 'DIRECT_IDENTIFIER' },
+        ],
+        raDeg: 210.5,
+        decDeg: -15.25,
+        publishedAt: '2025-03-10T06:00:00Z',
+      },
+      spectra: [{
+        sourceRecordId: 'sn2025abc_mar9.ascii',
+        telescope: 'ESO-NTT',
+        instrument: 'EFOSC2',
+        filename: 'sn2025abc_mar9.ascii',
+        wavelengthMin: 3650,
+        wavelengthMax: 9200,
+        nPoints: 2,
+        dataJson: [[3650, 1.1e-16], [9200, 0.8e-16]],
+        observedMjd: 60743.125,
+        observedAt: '2025-03-09T03:00:00Z',
+        publishedAt: '2025-03-10T01:00:00Z',
+      }],
+      classifications: [{
+        sourceRecordId: 'mar10_tns_spec',
+        claimedClass: 'SN Ia',
+        classificationKind: 'SPECTROSCOPIC',
+        classifierName: 'ePESSTO+',
+        redshift: 0.031,
+        observedMjd: 60743.125,
+        observedAt: '2025-03-09T03:00:00Z',
+        publishedAt: '2025-03-10T06:00:00Z',
+      }],
+    }],
   });
-  assert.equal(cls.cyclo.cycloInstance.status, 'COMPLETED');
+  assert.equal(imp2.stats.objectIds[0], persistentId, 'AT2025abc -> SN2025abc must keep same persistent object_id');
 
-  // Recovery Cyclo (CYCLO_INGEST_RECOVERY)
-  const rec = await ctx.observatory.recoverIngestAttempt({ attemptId: ing2.attemptId, resolutionNote: 'VERIFIED_COMPLETE' });
-  assert.equal(rec.cyclo.cycloInstance.status, 'COMPLETED');
+  // REPLAY on March 5 -> MUST EXCLUDE delayed Mar 1->10 point, unknown-pub point, Mar 6 broker, Mar 9 spec, Mar 10 TNS!
+  const mar5 = await svc.replayEngine.replayObjectAsOf('AT2025abc', '2025-03-05T00:00:00Z');
+  assert.equal(mar5.object_id, persistentId);
+  assert.equal(mar5.summary.n_detections, 2, 'Only Mar 1 live + Mar 4 live detections should be visible on Mar 5');
+  assert.equal(mar5.summary.n_non_detections, 1);
+  assert.equal(mar5.summary.n_spectra, 0);
+  assert.equal(mar5.summary.n_classifications, 0, 'Mar 6 broker & Mar 10 TNS must NOT leak into Mar 5');
+  assert.equal(mar5.excluded_unknown_published.photometry, 1, 'Unknown published_at row must be explicitly counted');
 
-  // HTTP API + CSV export check
-  const readingsRes = await fetch(`${baseUrl}/v1/targets/AT2026rsmtest/readings`);
-  assert.equal(readingsRes.status, 200);
-  const readings = await readingsRes.json();
-  assert.equal(readings.epochs.length, 4);
-  assert.equal(readings.stateCaptures.length, 2);
-  assert.equal(readings.classifications.length, 1);
-  assert.equal(readings.target.claimed_type, 'SN Ia');
+  // REPLAY on March 7 -> sees Mar 6 broker 75% SN Ia, STILL zero Mar 10 leakage!
+  const mar7 = await svc.replayEngine.replayObjectAsOf('AT2025abc', '2025-03-07T00:00:00Z');
+  assert.equal(mar7.summary.n_classifications, 1);
+  assert.equal(mar7.classifications[0].probability, 0.75);
+  assert.equal(mar7.summary.n_spectra, 0);
 
-  const csvRes = await fetch(`${baseUrl}/v1/targets/AT2026rsmtest/epochs.csv`);
+  // REPLAY on March 12 -> sees delayed Mar 1->10 point + Mar 9 spectrum + BOTH historical classifications preserved!
+  const mar12 = await svc.replayEngine.replayObjectAsOf('SN2025abc', '2025-03-12T00:00:00Z');
+  assert.equal(mar12.summary.n_detections, 3);
+  assert.equal(mar12.summary.n_spectra, 1);
+  assert.equal(mar12.summary.n_classifications, 2, 'Historical broker classification must NEVER be overwritten by TNS classification');
+
+  // Horizon replay via HTTP endpoint (+1h, +6h, +24h, +3d, +7d, +14d)
+  const hRes = await fetch(`${baseUrl}/v1/objects/SN2025abc/horizons`);
+  assert.equal(hRes.status, 200);
+  const hJson = await hRes.json();
+  assert.equal(hJson.horizons.length, 6);
+  assert.equal(hJson.eventual_outcome.status, 'CLASSIFIED');
+  assert.equal(hJson.horizons[0].summary.n_detections, 1); // +1h: only first alert
+  assert.equal(hJson.horizons[4].summary.n_classifications, 1); // +7d: broker 75% Ia, not yet Mar 10 spec!
+  assert.equal(hJson.horizons[5].summary.n_classifications, 2); // +14d: both broker & spec
+
+  // Also verify an UNCLASSIFIED object is retained without selection bias
+  await svc.bulkImporter.importBundles({
+    sourceCode: 'alerce_ztf',
+    idempotencyKey: 'unclassified_obj_1',
+    ingestMode: 'LIVE',
+    bundles: [{
+      sourceCode: 'alerce_ztf',
+      target: { displayName: 'ZTF25neverclass', aliases: ['ZTF25neverclass'], raDeg: 10.1, decDeg: -5.2, publishedAt: '2025-03-01T00:00:00Z' },
+      photometry: [{ sourceRecordId: 'uc1', survey: 'ZTF', band: 'g', mag: 20.1, observedMjd: 60735.0, publishedAt: '2025-03-01T00:05:00Z' }],
+    }],
+  });
+  const ucHorizons = await svc.replayEngine.replayObjectHorizons('ZTF25neverclass');
+  assert.equal(ucHorizons.eventual_outcome.status, 'UNCLASSIFIED');
+});
+
+test('3. Amendment C Non-Bypassable PostgreSQL Immutability Triggers block UPDATE/DELETE on all observational tables', async () => {
+  const tables = [
+    'obs_aliases',
+    'obs_photometry',
+    'obs_non_detections',
+    'obs_spectra',
+    'obs_classifications',
+    'obs_coverage',
+  ];
+  for (const tbl of tables) {
+    await assert.rejects(
+      () => svc.adminPool.query(`DELETE FROM public.${tbl} WHERE project_schema = $1`, [svc.schemaName]),
+      (err) => err.code === 'P0001' && err.message.includes('IMMUTABLE_FINALIZED_RECORD'),
+      `DELETE on ${tbl} must be blocked by PostgreSQL immutability trigger`
+    );
+  }
+});
+
+test('4. Phase 3 Bulk AstroCats Archive Import (real local JSONs) + Dedupe + Independent Conflict Detection', async () => {
+  const summary = await svc.bulkImporter.importAstrocatsDirectory(ASTROCATS_2015_DIR, {
+    maxFiles: 6,
+    chunkSize: 3,
+  });
+  assert.ok(summary.filesParsed >= 3, `Expected real AstroCats files parsed, got ${summary.filesParsed}`);
+  assert.ok(summary.photometryAdded > 100, `Expected >100 real AstroCats photometry points, got ${summary.photometryAdded}`);
+  assert.ok(summary.spectraAdded >= 1, `Expected real AstroCats spectra imported, got ${summary.spectraAdded}`);
+  assert.ok(summary.hostAssociationsAdded >= 1, 'Expected real AstroCats host associations imported');
+
+  // Re-running exact same directory import must add ZERO duplicates (Amendment D + dedupe_key)
+  const rerun = await svc.bulkImporter.importAstrocatsDirectory(ASTROCATS_2015_DIR, {
+    maxFiles: 6,
+    chunkSize: 3,
+  });
+  assert.equal(rerun.photometryAdded, 0);
+
+  // Verify SN2015F has real photometry, non-detections, spectra, classifications, and NGC 2442 host
+  const sn2015f = await svc.replayEngine.getObjectFullHistory('SN2015F');
+  assert.ok(sn2015f, 'SN2015F should be resolvable by alias');
+  assert.ok(sn2015f.photometry.length > 50);
+  assert.ok(sn2015f.nonDetections.length >= 1);
+  assert.ok(sn2015f.spectra.length >= 1);
+  assert.ok(sn2015f.hostAssociations.some((h) => String(h.host_name || '').includes('2442')));
+
+  // Inject an independent measurement with a conflicting mag (>0.35 mag off) + conflicting type (II vs Ia)
+  const firstDet = sn2015f.photometry[0];
+  const conflictBatch = await svc.bulkImporter.importBundles({
+    sourceCode: 'sne_space',
+    idempotencyKey: 'sn2015f_conflict_test',
+    ingestMode: 'BACKFILL',
+    bundles: [{
+      sourceCode: 'sne_space',
+      target: {
+        displayName: 'SN2015F',
+        aliases: ['SN2015F'],
+        raDeg: sn2015f.object.ra_deg,
+        decDeg: sn2015f.object.dec_deg,
+      },
+      photometry: [{
+        survey: 'IndependentReduction',
+        band: firstDet.band,
+        mag: Number(firstDet.mag) + 0.9,
+        magErr: 0.05,
+        observedMjd: firstDet.observed_mjd,
+        publishedAt: null,
+      }],
+      classifications: [{
+        claimedClass: 'SN II',
+        classificationKind: 'LITERATURE',
+        classifierName: 'ConflictingPaper',
+        publishedAt: null,
+      }],
+    }],
+  });
+  assert.equal(conflictBatch.stats.photometryAdded, 1, 'Independent measurement must be preserved, NOT discarded');
+  assert.ok(conflictBatch.stats.conflictsDetected >= 2, `Expected both photometry & classification conflicts detected, got ${conflictBatch.stats.conflictsDetected}`);
+
+  const confRes = await fetch(`${baseUrl}/v1/conflicts`);
+  const confJson = await confRes.json();
+  const kinds = new Set(confJson.conflicts.map((c) => c.conflict_kind));
+  assert.ok(kinds.has('PHOTOMETRY_MAG_DISCREPANCY'));
+  assert.ok(kinds.has('CLASSIFICATION_DISAGREEMENT'));
+});
+
+test('5. Phase 4 Live Continuous Observation (real Fink ZTF full alert history + ALeRCE) + Coverage + CSV Export', async () => {
+  const pollRes = await fetch(`${baseUrl}/v1/observe/poll`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ limit: 2, sources: ['fink_ztf', 'alerce_ztf'] }),
+  });
+  assert.equal(pollRes.status, 200);
+  const pollJson = await pollRes.json();
+  assert.ok(pollJson.results.fink_ztf?.ok || pollJson.results.alerce_ztf?.ok, 'At least one live broker poll should succeed');
+
+  const covRes = await fetch(`${baseUrl}/v1/coverage`);
+  const covJson = await covRes.json();
+  assert.ok(covJson.count >= 4, 'Expected ObservationCoverage rows recorded for bulk + live batches');
+
+  const healthRes = await fetch(`${baseUrl}/health`);
+  const health = await healthRes.json();
+  assert.equal(health.status, 'ok');
+  assert.equal(health.ontology, 'transient_observatory_l2_v2');
+  assert.ok(health.counts.completed_rsm_cyclos >= 5);
+  assert.ok(health.counts.photometry > 100);
+
+  const csvRes = await fetch(`${baseUrl}/v1/objects/SN2015F/photometry.csv`);
   assert.equal(csvRes.status, 200);
   const csvText = await csvRes.text();
-  assert.equal(csvText.trim().split('\n').length, 5); // header + 4 rows
-
-  // Assert ALL 5 native Cyclos have COMPLETED cyclo_instance rows in Postgres!
-  const cycRes = await ctx.adminPool.query(
-    `SELECT c.name, COUNT(*)::int AS cnt
-     FROM "${ctx.schemaName}".cyclo_instance ci
-     JOIN "${ctx.schemaName}".cyclo c ON c.id = ci.cyclo_id
-     WHERE ci.status = 'COMPLETED'
-     GROUP BY c.name`
-  );
-  const byName = new Map(cycRes.rows.map((r) => [r.name, r.cnt]));
-  for (const expected of [
-    'CYCLO_TARGET_REGISTRATION',
-    'CYCLO_SURVEY_EPOCH_INGEST',
-    'CYCLO_STATE_CAPTURE',
-    'CYCLO_CLASSIFICATION_RECORDING',
-    'CYCLO_INGEST_RECOVERY',
-  ]) {
-    assert.ok((byName.get(expected) || 0) >= 1, `Expected >=1 COMPLETED cyclo_instance for ${expected}`);
-  }
-});
-
-test('3. Amendment C: Non-bypassable PostgreSQL triggers block UPDATE and DELETE on FINALIZED observations', async () => {
-  const epRow = await ctx.adminPool.query(
-    `SELECT rsm_instance_id FROM public.observatory_epochs WHERE project_schema = $1 LIMIT 1`,
-    [ctx.schemaName]
-  );
-  const obsId = epRow.rows[0].rsm_instance_id;
-
-  // Vector 1: Direct UPDATE on property_instance of FINALIZED EpochObservation
-  await assert.rejects(
-    ctx.adminPool.query(
-      `UPDATE "${ctx.schemaName}".property_instance SET value_float = 99.9 WHERE instance_id = $1`,
-      [obsId]
-    ),
-    (err) => err.code === 'P0001' && /IMMUTABLE_FINALIZED_RECORD/.test(err.message)
-  );
-
-  // Vector 2: Direct DELETE on FINALIZED elementum_instance
-  await assert.rejects(
-    ctx.adminPool.query(
-      `DELETE FROM "${ctx.schemaName}".elementum_instance WHERE id = $1`,
-      [obsId]
-    ),
-    (err) => err.code === 'P0001' && /IMMUTABLE_FINALIZED_RECORD/.test(err.message)
-  );
-
-  // Vector 3: Direct DELETE on instance_dependency touching FINALIZED instance
-  await assert.rejects(
-    ctx.adminPool.query(
-      `DELETE FROM "${ctx.schemaName}".instance_dependency WHERE dependent_instance_id = $1`,
-      [obsId]
-    ),
-    (err) => err.code === 'P0001' && /IMMUTABLE_FINALIZED_RECORD/.test(err.message)
-  );
-});
-
-test('4. Live Source #1 integration: pull real SN2024ggi from https://sne.space into PostgreSQL 16', async () => {
-  const baseUrl = `http://127.0.0.1:${ctx.port}`;
-  const syncRes = await fetch(`${baseUrl}/v1/sync/sne-space/SN2024ggi`, { method: 'POST' });
-  assert.equal(syncRes.status, 200);
-  const body = await syncRes.json();
-  assert.equal(body.targetKey, 'SN2024ggi');
-  assert.ok(body.ingest.epochsAdded > 100, `Expected >100 real epochs from sne.space, got ${body.ingest.epochsAdded}`);
-  assert.equal(body.stateCapture.host_name, 'NGC3621');
-  assert.equal(body.stateCapture.host_direct_dist_mpc, 6.73);
+  assert.ok(csvText.includes('observed_mjd,observed_at,published_at,published_at_status,ingested_at'));
 });

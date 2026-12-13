@@ -1,87 +1,185 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
-import {
-  fetchFromAlerce,
-  fetchFromFinkLsst,
-  fetchFromFinkZtf,
-  fetchFromLasairSql,
-  fetchFromSneSpace,
-} from '../connectors/brokerConnectors.js';
+import { parseAstrocatsJson } from '../importers/astrocatsParser.js';
+import { parseTnsPublicCsv } from '../importers/historicalConnectors.js';
 
-export function createGatewayApp({ observatory, adminPool, schemaName }) {
+export function createGatewayApp({
+  adminPool,
+  schemaName,
+  identityResolver,
+  bulkImporter,
+  replayEngine,
+  continuousObserver,
+}) {
   const app = express();
   app.use(cors());
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/health', async (_req, res) => {
     try {
-      const [tCnt, eCnt, cCnt, cycCnt] = await Promise.all([
-        adminPool.query('SELECT COUNT(*)::int AS c FROM public.observatory_targets WHERE project_schema = $1', [schemaName]),
-        adminPool.query('SELECT COUNT(*)::int AS c FROM public.observatory_epochs WHERE project_schema = $1', [schemaName]),
-        adminPool.query('SELECT COUNT(*)::int AS c FROM public.observatory_state_captures WHERE project_schema = $1', [schemaName]),
+      const [obj, alias, phot, nondet, spec, cls, host, cov, conf, cyc] = await Promise.all([
+        adminPool.query(`SELECT COUNT(*)::int AS c FROM public.obs_objects WHERE project_schema = $1 AND identity_status = 'ACTIVE'`, [schemaName]),
+        adminPool.query(`SELECT COUNT(*)::int AS c FROM public.obs_aliases WHERE project_schema = $1`, [schemaName]),
+        adminPool.query(`SELECT COUNT(*)::int AS c FROM public.obs_photometry WHERE project_schema = $1`, [schemaName]),
+        adminPool.query(`SELECT COUNT(*)::int AS c FROM public.obs_non_detections WHERE project_schema = $1`, [schemaName]),
+        adminPool.query(`SELECT COUNT(*)::int AS c FROM public.obs_spectra WHERE project_schema = $1`, [schemaName]),
+        adminPool.query(`SELECT COUNT(*)::int AS c FROM public.obs_classifications WHERE project_schema = $1`, [schemaName]),
+        adminPool.query(`SELECT COUNT(*)::int AS c FROM public.obs_host_associations WHERE project_schema = $1`, [schemaName]),
+        adminPool.query(`SELECT COUNT(*)::int AS c FROM public.obs_coverage WHERE project_schema = $1`, [schemaName]),
+        adminPool.query(`SELECT COUNT(*)::int AS c FROM public.obs_conflicts WHERE project_schema = $1`, [schemaName]),
         adminPool.query(`SELECT COUNT(*)::int AS c FROM "${schemaName}".cyclo_instance WHERE status = 'COMPLETED'`),
       ]);
       res.json({
         status: 'ok',
         service: 'sne-rsm-observatory',
+        ontology: 'transient_observatory_l2_v2',
         schema: schemaName,
-        targets: tCnt.rows[0].c,
-        epochs_recorded: eCnt.rows[0].c,
-        state_captures: cCnt.rows[0].c,
-        completed_cyclos: cycCnt.rows[0].c,
+        counts: {
+          active_objects: obj.rows[0].c,
+          aliases: alias.rows[0].c,
+          photometry: phot.rows[0].c,
+          non_detections: nondet.rows[0].c,
+          spectra: spec.rows[0].c,
+          classifications: cls.rows[0].c,
+          host_associations: host.rows[0].c,
+          coverage_windows: cov.rows[0].c,
+          conflicts_detected: conf.rows[0].c,
+          completed_rsm_cyclos: cyc.rows[0].c,
+        },
       });
     } catch (err) {
       res.status(500).json({ status: 'error', error: err.message });
     }
   });
 
-  // Register a target directly
-  app.post('/v1/targets', async (req, res) => {
+  // =========================================================================
+  // PHASE 1: CANONICAL IDENTITY RESOLUTION & REVERSIBLE MERGES
+  // =========================================================================
+
+  app.post('/v1/identity/resolve', async (req, res) => {
     try {
-      const out = await observatory.registerTarget(req.body || {});
-      res.status(201).json(out);
+      const out = await identityResolver.resolveOrCreateObject(req.body || {}, {
+        candidateRadiusArcsec: Number(req.body?.candidateRadiusArcsec || 3.0),
+        allowSourceBackedMerge: Boolean(req.body?.allowSourceBackedMerge),
+      });
+      res.status(out.created ? 201 : 200).json(out);
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  // List stored targets with reading counts
-  app.get('/v1/targets', async (req, res) => {
+  app.get('/v1/identity/candidates', async (req, res) => {
     try {
+      const status = String(req.query.status || 'PENDING').toUpperCase();
       const limit = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
-      const rows = await observatory.listTargets({ limit });
-      res.json({ count: rows.length, targets: rows });
+      const rows = await identityResolver.listCandidateMatches({ status, limit });
+      res.json({ count: rows.length, candidates: rows });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  // Raw time-series readings + point-in-time captures + classifications for one target
-  app.get('/v1/targets/:targetKey/readings', async (req, res) => {
+  app.post('/v1/identity/merge', async (req, res) => {
     try {
-      const data = await observatory.getTargetReadings(req.params.targetKey);
-      if (!data) return res.status(404).json({ error: 'Target not found' });
+      const { sourceObjectId, targetObjectId, sourceCode, evidenceType, reason, evidenceJson } = req.body || {};
+      const out = await identityResolver.mergeObjects(sourceObjectId, targetObjectId, {
+        sourceCode: sourceCode || 'operator',
+        evidenceType: evidenceType || 'OPERATOR_MERGE',
+        reason: reason || 'Explicit identity merge',
+        evidenceJson: evidenceJson || {},
+      });
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/v1/identity/merges/:mergeId/revert', async (req, res) => {
+    try {
+      const out = await identityResolver.revertMerge(req.params.mergeId, {
+        reason: req.body?.reason || 'Association disproved',
+      });
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // =========================================================================
+  // OBJECT QUERIES & ZERO-LEAKAGE HISTORICAL REPLAY ENGINE
+  // =========================================================================
+
+  app.get('/v1/objects', async (req, res) => {
+    try {
+      const limit = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+      const offset = Math.max(0, Number(req.query.offset || 0));
+      const rows = await replayEngine.listObjects({ limit, offset });
+      res.json({ count: rows.length, objects: rows });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Accepts either internal UUID object_id OR any external alias (e.g. SN2024ggi, ZTF26...)
+  app.get('/v1/objects/:ref', async (req, res) => {
+    try {
+      const data = await replayEngine.getObjectFullHistory(req.params.ref);
+      if (!data) return res.status(404).json({ error: 'Object not found' });
       res.json(data);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  // Export raw epochs for one target as CSV for offline Python/notebook analysis
-  app.get('/v1/targets/:targetKey/epochs.csv', async (req, res) => {
+  // Strict point-in-time causal replay: GET /v1/objects/:ref/replay?as_of=2025-03-05T00:00:00Z
+  app.get('/v1/objects/:ref/replay', async (req, res) => {
     try {
-      const data = await observatory.getTargetReadings(req.params.targetKey);
-      if (!data) return res.status(404).send('Target not found');
+      const asOf = String(req.query.as_of || '').trim();
+      if (!asOf) return res.status(400).json({ error: 'Query parameter as_of (ISO-8601 UTC) is required' });
+      const policy = req.query.unknown_policy === 'INCLUDE_BY_OBSERVED_AT' ? 'INCLUDE_BY_OBSERVED_AT' : 'EXCLUDE';
+      const data = await replayEngine.replayObjectAsOf(req.params.ref, asOf, { unknownPublishedPolicy: policy });
+      if (!data) return res.status(404).json({ error: 'Object not found' });
+      res.json(data);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Multi-horizon replay (+1h, +6h, +24h, +3d, +7d, +14d) + strictly separated eventual_outcome
+  app.get('/v1/objects/:ref/horizons', async (req, res) => {
+    try {
+      const rawHours = String(req.query.hours || '1,6,24,72,168,336');
+      const horizonsHours = rawHours
+        .split(',')
+        .map((x) => Number(x.trim()))
+        .filter((n) => Number.isFinite(n) && n >= 0);
+      const policy = req.query.unknown_policy === 'INCLUDE_BY_OBSERVED_AT' ? 'INCLUDE_BY_OBSERVED_AT' : 'EXCLUDE';
+      const data = await replayEngine.replayObjectHorizons(req.params.ref, {
+        horizonsHours: horizonsHours.length ? horizonsHours : [1, 6, 24, 72, 168, 336],
+        unknownPublishedPolicy: policy,
+      });
+      if (!data) return res.status(404).json({ error: 'Object not found' });
+      res.json(data);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Raw CSV export of tri-temporal photometry for offline Python / notebook analysis
+  app.get('/v1/objects/:ref/photometry.csv', async (req, res) => {
+    try {
+      const data = await replayEngine.getObjectFullHistory(req.params.ref);
+      if (!data) return res.status(404).send('Object not found');
       const cols = [
-        'obs_key', 'target_key', 'source_code', 'observed_mjd', 'ingested_at',
-        'survey', 'band', 'mag', 'mag_err', 'upper_limit_mag', 'flux_ujy',
-        'flux_err_ujy', 'is_forced_phot', 'sgscore1', 'broker_p_sn', 'broker_p_ia',
+        'obs_id', 'origin_object_id', 'source_code', 'survey', 'telescope', 'instrument',
+        'band', 'mag_system', 'mag', 'mag_err', 'flux_ujy', 'flux_err_ujy', 'is_forced_phot',
+        'observed_mjd', 'observed_at', 'published_at', 'published_at_status', 'ingested_at',
       ];
       const lines = [cols.join(',')];
-      for (const e of data.epochs) {
+      for (const p of data.photometry) {
         lines.push(cols.map((c) => {
-          const v = e[c];
+          const v = p[c];
           if (v === null || v === undefined) return '';
           const s = v instanceof Date ? v.toISOString() : String(v);
           return s.includes(',') ? `"${s.replace(/"/g, '""')}"` : s;
@@ -94,40 +192,19 @@ export function createGatewayApp({ observatory, adminPool, schemaName }) {
     }
   });
 
-  // Ingest explicit raw epochs for a target
-  app.post('/v1/targets/:targetKey/ingest', async (req, res) => {
-    try {
-      const { sourceCode, idempotencyKey, epochs } = req.body || {};
-      const out = await observatory.ingestEpochs({
-        targetKey: req.params.targetKey,
-        sourceCode,
-        idempotencyKey: idempotencyKey || `ing_${crypto.randomUUID()}`,
-        epochs: Array.isArray(epochs) ? epochs : [],
-      });
-      res.json(out);
-    } catch (err) {
-      res.status(400).json({ error: err.message });
-    }
-  });
+  // =========================================================================
+  // PHASE 3: BULK HISTORICAL IMPORT (AstroCats, TNS CSV, Lasair, Fink/ALeRCE)
+  // =========================================================================
 
-  // Commit a factual point-in-time state capture
-  app.post('/v1/targets/:targetKey/capture-state', async (req, res) => {
+  // Import raw structured bundles directly (PostgreSQL bulk transaction)
+  app.post('/v1/import/bundles', async (req, res) => {
     try {
-      const out = await observatory.captureTargetState(req.params.targetKey, {
-        capturedAtIso: req.body?.capturedAtIso || new Date().toISOString(),
-      });
-      res.json(out);
-    } catch (err) {
-      res.status(400).json({ error: err.message });
-    }
-  });
-
-  // Record a reported classification
-  app.post('/v1/targets/:targetKey/classifications', async (req, res) => {
-    try {
-      const out = await observatory.recordClassification({
-        targetKey: req.params.targetKey,
-        ...(req.body || {}),
+      const { sourceCode, bundles, idempotencyKey, ingestMode } = req.body || {};
+      const out = await bulkImporter.importBundles({
+        sourceCode: sourceCode || 'astrocats',
+        bundles: Array.isArray(bundles) ? bundles : [],
+        idempotencyKey: idempotencyKey || `api_${crypto.randomUUID()}`,
+        ingestMode: ingestMode || 'HISTORICAL_BULK',
       });
       res.status(201).json(out);
     } catch (err) {
@@ -135,58 +212,133 @@ export function createGatewayApp({ observatory, adminPool, schemaName }) {
     }
   });
 
-  // Live pull from sne.space -> register + ingest raw epochs + capture point-in-time state
-  app.post('/v1/sync/sne-space/:eventName', async (req, res) => {
+  // Import a single AstroCats JSON payload directly
+  app.post('/v1/import/astrocats-json', async (req, res) => {
     try {
-      const fetched = await fetchFromSneSpace(req.params.eventName);
-      await observatory.registerTarget(fetched.target);
-      const idempotencyKey = `sne_space:${fetched.target.target_key}:${new Date().toISOString().slice(0, 13)}`;
-      const ing = await observatory.ingestEpochs({
-        targetKey: fetched.target.target_key,
-        sourceCode: 'sne_space',
-        idempotencyKey,
-        epochs: fetched.epochs,
+      const parsed = parseAstrocatsJson(req.body, { sourceCode: 'astrocats' });
+      if (!parsed) return res.status(400).json({ error: 'Invalid AstroCats JSON payload' });
+      const out = await bulkImporter.importBundles({
+        sourceCode: 'astrocats',
+        bundles: [parsed],
+        idempotencyKey: `astrocats_json:${parsed.target.displayName}:${Date.now()}`,
+        ingestMode: 'HISTORICAL_BULK',
       });
-      const cap = await observatory.captureTargetState(fetched.target.target_key);
-      res.json({ targetKey: fetched.target.target_key, ingest: ing, stateCapture: cap.summary });
+      res.status(201).json(out);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Bulk-import a local AstroCats directory tree
+  app.post('/v1/import/astrocats-dir', async (req, res) => {
+    try {
+      const { dirPath, maxFiles = 500, chunkSize = 50 } = req.body || {};
+      if (!dirPath) return res.status(400).json({ error: 'dirPath is required' });
+      const summary = await bulkImporter.importAstrocatsDirectory(dirPath, {
+        maxFiles: Number(maxFiles),
+        chunkSize: Number(chunkSize),
+      });
+      res.json(summary);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Import TNS public objects CSV text
+  app.post('/v1/import/tns-csv', async (req, res) => {
+    try {
+      const csvText = String(req.body?.csvText || '');
+      if (!csvText) return res.status(400).json({ error: 'csvText is required' });
+      const bundles = parseTnsPublicCsv(csvText, { limit: Number(req.body?.limit || 5000) });
+      const out = await bulkImporter.importBundles({
+        sourceCode: 'tns_archive',
+        bundles,
+        idempotencyKey: req.body?.idempotencyKey || `tns_csv:${Date.now()}`,
+        ingestMode: 'HISTORICAL_BULK',
+      });
+      res.status(201).json(out);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Pull one event from sne.space
+  app.post('/v1/import/sne-space/:eventName', async (req, res) => {
+    try {
+      const out = await continuousObserver.importSneSpaceEvent(req.params.eventName);
+      res.json(out);
     } catch (err) {
       res.status(502).json({ error: err.message });
     }
   });
 
-  // Live pull from Fink (ZTF + Rubin LSST), ALeRCE, and Lasair SQL -> zero TNS hammering
-  app.post('/v1/sync/brokers', async (req, res) => {
+  // Pull full historical broker alerts & lightcurve for one ZTF object (Fink + ALeRCE)
+  app.post('/v1/import/broker-history/:ztfOid', async (req, res) => {
     try {
-      const limit = Math.min(50, Math.max(1, Number(req.body?.limit || 10)));
-      const batches = [];
-      const [finkZtf, finkLsst, alerce, lasair] = await Promise.allSettled([
-        fetchFromFinkZtf({ nPerClass: limit }),
-        fetchFromFinkLsst({ n: limit }),
-        fetchFromAlerce({ pageSize: limit }),
-        fetchFromLasairSql({ limit }),
-      ]);
-      for (const r of [finkZtf, finkLsst, alerce, lasair]) {
-        if (r.status === 'fulfilled' && Array.isArray(r.value)) batches.push(...r.value);
-      }
+      const out = await continuousObserver.importZtfObjectHistory(req.params.ztfOid);
+      res.json(out);
+    } catch (err) {
+      res.status(502).json({ error: err.message });
+    }
+  });
 
-      const hourBucket = new Date().toISOString().slice(0, 13);
-      let targetsProcessed = 0;
-      let epochsAdded = 0;
-      for (const item of batches) {
-        await observatory.registerTarget(item.target);
-        const ing = await observatory.ingestEpochs({
-          targetKey: item.target.target_key,
-          sourceCode: item.source_code,
-          idempotencyKey: `${item.source_code}:${item.target.target_key}:${hourBucket}`,
-          epochs: item.epochs,
-        });
-        if (ing.epochsAdded > 0) {
-          await observatory.captureTargetState(item.target.target_key);
-        }
-        targetsProcessed += 1;
-        epochsAdded += ing.epochsAdded;
-      }
-      res.json({ targetsProcessed, epochsAdded, sources: { finkZtf: finkZtf.status, finkLsst: finkLsst.status, alerce: alerce.status, lasair: lasair.status } });
+  // Backfill a 2022–2026 date window from Lasair crossmatch_tns
+  app.post('/v1/import/lasair-window', async (req, res) => {
+    try {
+      const { startDate, endDate = null, limit = 500 } = req.body || {};
+      if (!startDate) return res.status(400).json({ error: 'startDate (YYYY-MM-DD) is required' });
+      const out = await continuousObserver.backfillLasairWindow({ startDate, endDate, limit: Number(limit) });
+      res.json(out);
+    } catch (err) {
+      res.status(502).json({ error: err.message });
+    }
+  });
+
+  // =========================================================================
+  // PHASE 4: CONTINUOUS OBSERVATION, CONFLICTS & COVERAGE / GAP TELEMETRY
+  // =========================================================================
+
+  app.post('/v1/observe/poll', async (req, res) => {
+    try {
+      const limitPerSource = Math.min(25, Math.max(1, Number(req.body?.limit || 5)));
+      const sources = Array.isArray(req.body?.sources) ? req.body.sources : undefined;
+      const out = await continuousObserver.pollAll({ limitPerSource, sources });
+      res.json(out);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/v1/conflicts', async (req, res) => {
+    try {
+      const limit = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+      const rows = await adminPool.query(
+        `SELECT c.*, o.display_name
+         FROM public.obs_conflicts c
+         JOIN public.obs_objects o ON o.object_id = c.canonical_object_id
+         WHERE c.project_schema = $1
+         ORDER BY c.detected_at DESC
+         LIMIT $2`,
+        [schemaName, limit]
+      );
+      res.json({ count: rows.rows.length, conflicts: rows.rows });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/v1/coverage', async (req, res) => {
+    try {
+      const limit = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+      const gapsOnly = req.query.gaps_only === 'true';
+      const rows = await adminPool.query(
+        `SELECT * FROM public.obs_coverage
+         WHERE project_schema = $1 ${gapsOnly ? 'AND gap_detected = TRUE' : ''}
+         ORDER BY captured_at DESC
+         LIMIT $2`,
+        [schemaName, limit]
+      );
+      res.json({ count: rows.rows.length, coverage: rows.rows });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
