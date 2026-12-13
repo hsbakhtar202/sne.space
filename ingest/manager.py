@@ -18,6 +18,17 @@ from ingest.alerce import (
 from ingest.astronomy import compute_cosmology, compute_peak_magnitudes, fetch_irsa_dust
 from ingest.coordinates import ra_dec_to_deg
 from ingest.arxiv_lit import search_arxiv_papers
+from ingest.asassn import (
+    convert_asassn_to_astrocats_photometry,
+    extract_asassn_metadata,
+    get_asassn_transient_lightcurve,
+    resolve_asassn_transient,
+)
+from ingest.atlas import (
+    fetch_atlas_forced_photometry,
+    get_atlas_api_token,
+    parse_atlas_forced_photometry,
+)
 from ingest.fink import (
     convert_fink_lsst_to_astrocats_photometry,
     convert_fink_ztf_to_astrocats_photometry,
@@ -29,6 +40,12 @@ from ingest.fink import (
     get_fink_lsst_sources,
     get_fink_ztf_lightcurve,
     resolve_tns_via_fink,
+)
+from ingest.gaia_alerts import (
+    extract_gaia_alert_id,
+    find_gaia_alert_from_index,
+    get_gaia_alert_lightcurve,
+    parse_gaia_lightcurve_csv,
 )
 from ingest.host_resolver import resolve_host_for_coords
 from ingest.spectra_utils import merge_spectrum_into_list
@@ -773,6 +790,214 @@ def enrich_event(
             except Exception as exc:
                 logger.warning("Fink broker enrich failed for %s: %s", clean_name, exc)
                 event.setdefault("photometry_ingest", {})["fink"] = {
+                    "status": "error",
+                    "error": str(exc),
+                }
+
+            # Helper: discovery MJD for scoping all-sky survey windows (ASAS-SN, ATLAS)
+            disc_mjd_val: Optional[float] = None
+            try:
+                disc_raw = str((event.get("discoverdate") or [{}])[0].get("value", "") or "").strip()
+                if disc_raw:
+                    from ingest.coordinates import parse_iso_datetime
+                    parsed_d = parse_iso_datetime(disc_raw.replace("/", "-"))
+                    if parsed_d:
+                        disc_mjd_val = float(parsed_d[1])
+            except Exception:
+                disc_mjd_val = None
+
+            # Fetch ASAS-SN Sky Patrol V3 difference-image photometry (all-sky g/V, zero auth)
+            try:
+                ra_entry = event.get("ra", [{}])[0].get("value")
+                dec_entry = event.get("dec", [{}])[0].get("value")
+                coords_deg = ra_dec_to_deg(ra_entry, dec_entry) if (ra_entry and dec_entry) else None
+                asassn_cand = resolve_asassn_transient(
+                    clean_name,
+                    aliases=aliases,
+                    ra_deg=coords_deg[0] if coords_deg else None,
+                    dec_deg=coords_deg[1] if coords_deg else None,
+                    max_cache_age=broker_cache_age,
+                )
+                asassn_added = 0
+                if asassn_cand and asassn_cand.get("transient_id") is not None:
+                    tid = int(asassn_cand["transient_id"])
+                    asassn_lc = get_asassn_transient_lightcurve(tid, max_cache_age=broker_cache_age)
+                    if asassn_lc:
+                        asassn_src = _get_or_add_source(
+                            event,
+                            name="ASAS-SN Sky Patrol",
+                            bibcode="2017PASP..129j4502K",
+                            reference="Kochanek et al. (2017)",
+                            url=f"https://asassn-v3.ifa.hawaii.edu/transients/{tid}",
+                            secondary=True,
+                        )
+                        asassn_photo = convert_asassn_to_astrocats_photometry(
+                            asassn_lc,
+                            source_alias=asassn_src,
+                            disc_mjd=disc_mjd_val,
+                        )
+                        existing_keys = {
+                            photometry_dedupe_key(p)
+                            for p in event.get("photometry", [])
+                            if isinstance(p, dict)
+                        }
+                        for p in asassn_photo:
+                            pkey = photometry_dedupe_key(p)
+                            if pkey not in existing_keys:
+                                event.setdefault("photometry", []).append(p)
+                                existing_keys.add(pkey)
+                                asassn_added += 1
+                        if asassn_added:
+                            event["photometry"].sort(key=lambda x: float(x.get("time", 0)))
+                        ameta = extract_asassn_metadata(asassn_lc)
+                        if ameta.get("discovery_name") and ameta["discovery_name"] not in aliases:
+                            aliases.append(ameta["discovery_name"])
+                            event.setdefault("alias", []).append({
+                                "value": ameta["discovery_name"],
+                                "source": asassn_src,
+                            })
+                        if ameta.get("claimedtype") and not event.get("claimedtype"):
+                            event["claimedtype"] = [{"value": ameta["claimedtype"], "source": asassn_src}]
+                        if ameta.get("redshift") and not event.get("redshift"):
+                            event["redshift"] = [{"value": ameta["redshift"], "source": asassn_src}]
+                        event.setdefault("photometry_ingest", {})["asassn"] = {
+                            "status": "ok" if asassn_photo else "empty",
+                            "transient_id": tid,
+                            "n_added": asassn_added,
+                            "n_points": len(asassn_photo),
+                        }
+                    else:
+                        event.setdefault("photometry_ingest", {})["asassn"] = {
+                            "status": "empty",
+                            "transient_id": tid,
+                        }
+                else:
+                    event.setdefault("photometry_ingest", {})["asassn"] = {"status": "empty"}
+            except Exception as exc:
+                logger.warning("ASAS-SN V3 enrich failed for %s: %s", clean_name, exc)
+                event.setdefault("photometry_ingest", {})["asassn"] = {
+                    "status": "error",
+                    "error": str(exc),
+                }
+
+            # Fetch ESA Gaia Photometric Science Alerts (all-sky G-band space photometry)
+            try:
+                gaia_id = extract_gaia_alert_id(aliases)
+                if not gaia_id:
+                    ra_entry = event.get("ra", [{}])[0].get("value")
+                    dec_entry = event.get("dec", [{}])[0].get("value")
+                    coords_deg = ra_dec_to_deg(ra_entry, dec_entry) if (ra_entry and dec_entry) else None
+                    allow_idx_dl = os.environ.get("SNE_GAIA_INDEX_DOWNLOAD", "0") == "1"
+                    gaia_id = find_gaia_alert_from_index(
+                        clean_name,
+                        ra_deg=coords_deg[0] if coords_deg else None,
+                        dec_deg=coords_deg[1] if coords_deg else None,
+                        allow_download=allow_idx_dl,
+                    )
+                    if gaia_id and gaia_id not in aliases:
+                        aliases.append(gaia_id)
+                        event.setdefault("alias", []).append({"value": gaia_id, "source": "Gaia Science Alerts"})
+
+                if gaia_id:
+                    gaia_csv = get_gaia_alert_lightcurve(gaia_id, max_cache_age=broker_cache_age)
+                    if gaia_csv:
+                        gaia_src = _get_or_add_source(
+                            event,
+                            name="Gaia Photometric Science Alerts",
+                            bibcode="2021A&A...652A..76H",
+                            reference="Hodgkin et al. (2021)",
+                            url=f"https://gsaweb.ast.cam.ac.uk/alerts/alert/{gaia_id}/",
+                            secondary=True,
+                        )
+                        gaia_photo = parse_gaia_lightcurve_csv(gaia_csv, source_alias=gaia_src, gaia_id=gaia_id)
+                        existing_keys = {
+                            photometry_dedupe_key(p)
+                            for p in event.get("photometry", [])
+                            if isinstance(p, dict)
+                        }
+                        gaia_added = 0
+                        for p in gaia_photo:
+                            pkey = photometry_dedupe_key(p)
+                            if pkey not in existing_keys:
+                                event.setdefault("photometry", []).append(p)
+                                existing_keys.add(pkey)
+                                gaia_added += 1
+                        if gaia_added:
+                            event["photometry"].sort(key=lambda x: float(x.get("time", 0)))
+                        event.setdefault("photometry_ingest", {})["gaia"] = {
+                            "status": "ok" if gaia_photo else "empty",
+                            "gaia_id": gaia_id,
+                            "n_added": gaia_added,
+                            "n_points": len(gaia_photo),
+                        }
+                    else:
+                        event.setdefault("photometry_ingest", {})["gaia"] = {
+                            "status": "empty",
+                            "gaia_id": gaia_id,
+                        }
+                else:
+                    event.setdefault("photometry_ingest", {})["gaia"] = {"status": "empty"}
+            except Exception as exc:
+                logger.warning("Gaia Alerts enrich failed for %s: %s", clean_name, exc)
+                event.setdefault("photometry_ingest", {})["gaia"] = {
+                    "status": "error",
+                    "error": str(exc),
+                }
+
+            # Fetch ATLAS Forced Photometry (all-sky c/o bands when ATLAS_API_TOKEN or cache present)
+            try:
+                ra_entry = event.get("ra", [{}])[0].get("value")
+                dec_entry = event.get("dec", [{}])[0].get("value")
+                coords_deg = ra_dec_to_deg(ra_entry, dec_entry) if (ra_entry and dec_entry) else None
+                if coords_deg is not None:
+                    atlas_mjd_min = (disc_mjd_val - 30.0) if disc_mjd_val is not None else None
+                    atlas_mjd_max = (disc_mjd_val + 365.0) if disc_mjd_val is not None else None
+                    atlas_txt = fetch_atlas_forced_photometry(
+                        clean_name,
+                        ra_deg=coords_deg[0],
+                        dec_deg=coords_deg[1],
+                        mjd_min=atlas_mjd_min,
+                        mjd_max=atlas_mjd_max,
+                        max_cache_age=broker_cache_age,
+                    )
+                    if atlas_txt:
+                        atlas_src = _get_or_add_source(
+                            event,
+                            name="ATLAS Forced Photometry",
+                            bibcode="2018PASP..130f4505T",
+                            reference="Tonry et al. (2018)",
+                            url="https://fallingstar-data.com/forcedphot/",
+                            secondary=True,
+                        )
+                        atlas_photo = parse_atlas_forced_photometry(atlas_txt, source_alias=atlas_src)
+                        existing_keys = {
+                            photometry_dedupe_key(p)
+                            for p in event.get("photometry", [])
+                            if isinstance(p, dict)
+                        }
+                        atlas_added = 0
+                        for p in atlas_photo:
+                            pkey = photometry_dedupe_key(p)
+                            if pkey not in existing_keys:
+                                event.setdefault("photometry", []).append(p)
+                                existing_keys.add(pkey)
+                                atlas_added += 1
+                        if atlas_added:
+                            event["photometry"].sort(key=lambda x: float(x.get("time", 0)))
+                        event.setdefault("photometry_ingest", {})["atlas"] = {
+                            "status": "ok" if atlas_photo else "empty",
+                            "n_added": atlas_added,
+                            "n_points": len(atlas_photo),
+                        }
+                    else:
+                        event.setdefault("photometry_ingest", {})["atlas"] = {
+                            "status": "empty" if get_atlas_api_token() else "unconfigured",
+                        }
+                else:
+                    event.setdefault("photometry_ingest", {})["atlas"] = {"status": "empty"}
+            except Exception as exc:
+                logger.warning("ATLAS forced photometry enrich failed for %s: %s", clean_name, exc)
+                event.setdefault("photometry_ingest", {})["atlas"] = {
                     "status": "error",
                     "error": str(exc),
                 }
