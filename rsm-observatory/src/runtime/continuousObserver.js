@@ -11,10 +11,11 @@ import {
 /**
  * Phase 4: Continuous Live Observation Orchestrator (Zero LLM Inference).
  *
- * Polls live brokers & catalog feeds, appends only genuinely new measurements,
- * preserves classification progression, detects conflicts deterministically,
- * and records ObservationCoverage + explicit gap flags whenever a source fails
- * or returns zero records.
+ * Correctly separates:
+ *   - COMPLETE_WITH_DATA  (normal data received -> gap_detected = false)
+ *   - COMPLETE_EMPTY      (source succeeded with 0 rows -> gap_detected = FALSE!)
+ *   - PARTIAL_TRUNCATED   (hit pagination limit -> gap_detected = TRUE!)
+ *   - FAILED_ERROR        (HTTP/network error -> gap_detected = TRUE!)
  */
 export class ContinuousObserver {
   constructor({ bulkImporter, adminPool, schemaName }) {
@@ -24,22 +25,32 @@ export class ContinuousObserver {
     this._timer = null;
   }
 
-  /**
-   * Run one complete deterministic live observation cycle across enabled sources.
-   */
   async pollAll({ limitPerSource = 5, sources = ['fink_ztf', 'fink_lsst', 'alerce_ztf', 'lasair_sql'] } = {}) {
     const windowEnd = new Date().toISOString();
     const hourBucket = windowEnd.slice(0, 13);
     const results = {};
 
     const tasks = {
-      fink_ztf: async () => fetchFinkZtfWithHistory({ nPerClass: limitPerSource }),
-      fink_lsst: async () => fetchFinkLsstRecent({ n: limitPerSource }),
-      alerce_ztf: async () => fetchAlerceRecent({ pageSizePerClass: limitPerSource }),
+      fink_ztf: async () => ({
+        bundles: await fetchFinkZtfWithHistory({ nPerClass: limitPerSource }),
+        requestedLimit: limitPerSource * 3,
+      }),
+      fink_lsst: async () => ({
+        bundles: await fetchFinkLsstRecent({ n: limitPerSource }),
+        requestedLimit: limitPerSource,
+      }),
+      alerce_ztf: async () => ({
+        bundles: await fetchAlerceRecent({ pageSizePerClass: limitPerSource }),
+        requestedLimit: limitPerSource * 3,
+      }),
       lasair_sql: async () => {
-        if (!process.env.LASAIR_API_TOKEN) return null; // unconfigured -> skip cleanly
+        if (!process.env.LASAIR_API_TOKEN) return null;
         const startDate = new Date(Date.now() - 14 * 86400 * 1000).toISOString().slice(0, 10);
-        return fetchLasairHistoricalWindow({ startDate, limit: Math.min(200, limitPerSource * 20) });
+        const lim = Math.min(200, limitPerSource * 20);
+        return {
+          bundles: await fetchLasairHistoricalWindow({ startDate, limit: lim }),
+          requestedLimit: lim,
+        };
       },
     };
 
@@ -48,31 +59,36 @@ export class ContinuousObserver {
       if (!fn) continue;
       const pollKey = `live:${srcCode}:${hourBucket}:${Date.now()}`;
       try {
-        const bundles = await fn();
-        if (bundles === null) {
+        const out = await fn();
+        if (out === null) {
           results[srcCode] = { skipped: true, reason: 'credentials_not_configured' };
           continue;
         }
+        const { bundles, requestedLimit } = out;
         const imp = await this.bulkImporter.importBundles({
           sourceCode: srcCode,
           bundles,
           idempotencyKey: pollKey,
           ingestMode: 'LIVE',
           windowEndAt: windowEnd,
-          gapDetected: bundles.length === 0,
-          gapReason: bundles.length === 0 ? `Source ${srcCode} returned 0 live items` : null,
+          requestedLimit,
+          upstreamReturned: bundles.length,
+          cursorName: 'live_poll',
+          cursorAfter: windowEnd,
         });
         results[srcCode] = { ok: true, ...imp };
       } catch (err) {
-        // Record an explicit ObservationCoverage gap row so ingestion gaps are observable!
         const gapRes = await this.bulkImporter.importBundles({
           sourceCode: srcCode,
           bundles: [],
-          idempotencyKey: `${pollKey}:gap`,
+          idempotencyKey: `${pollKey}:error`,
           ingestMode: 'LIVE',
           windowEndAt: windowEnd,
+          retrievalStatus: 'FAILED_ERROR',
+          upstreamReturned: 0,
           gapDetected: true,
           gapReason: `Poll error: ${err.message}`,
+          cursorName: 'live_poll',
         }).catch(() => null);
         results[srcCode] = { ok: false, error: err.message, gapRecorded: Boolean(gapRes) };
       }
@@ -81,9 +97,6 @@ export class ContinuousObserver {
     return { polledAt: windowEnd, results };
   }
 
-  /**
-   * Pull full historical lightcurve + alert packets for a specific ZTF object from both Fink and ALeRCE.
-   */
   async importZtfObjectHistory(ztfOid) {
     const out = {};
     const [fink, alerce] = await Promise.allSettled([
@@ -116,9 +129,6 @@ export class ContinuousObserver {
     return { ztfOid, ...out };
   }
 
-  /**
-   * Pull one event from sne.space and import all photometry, non-detections, spectra, classifications, and hosts.
-   */
   async importSneSpaceEvent(eventName) {
     const bundle = await fetchFromSneSpace(eventName);
     return this.bulkImporter.importBundles({
@@ -129,9 +139,6 @@ export class ContinuousObserver {
     });
   }
 
-  /**
-   * Backfill a historical date range from Lasair `crossmatch_tns` (e.g. 2022-01-01 to 2026-12-31).
-   */
   async backfillLasairWindow({ startDate, endDate, limit = 500 }) {
     const bundles = await fetchLasairHistoricalWindow({ startDate, endDate, limit });
     return this.bulkImporter.importBundles({
@@ -141,8 +148,11 @@ export class ContinuousObserver {
       ingestMode: 'BACKFILL',
       windowStartAt: startDate ? `${startDate}T00:00:00.000Z` : null,
       windowEndAt: endDate ? `${endDate}T00:00:00.000Z` : new Date().toISOString(),
-      gapDetected: bundles.length === 0,
-      gapReason: bundles.length === 0 ? `No Lasair rows in [${startDate}, ${endDate || 'now'})` : null,
+      requestedLimit: limit,
+      upstreamReturned: bundles.length,
+      cursorName: 'lasair_historical',
+      cursorBefore: startDate,
+      cursorAfter: endDate || new Date().toISOString().slice(0, 10),
     });
   }
 

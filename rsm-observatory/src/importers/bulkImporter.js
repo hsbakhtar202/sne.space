@@ -16,27 +16,30 @@ export const DEFAULT_OBSERVATION_SOURCES = [
 
 /**
  * Dedupe key rules:
- *   Deduplicate REPEATED identical deliveries from the SAME source
- *   WITHOUT discarding independent measurements from different sources/instruments/reductions.
+ *   - Identical redelivery (same origin_object_id + source_code + sourceRecordId + reductionId) -> deduplicated!
+ *   - Different reductions of the SAME exposure (same exposureKey, different reductionId) -> BOTH RETAINED!
+ *   - Independent measurements from different surveys/sources -> BOTH RETAINED!
  */
 function photDedupeKey(originObjectId, sourceCode, p) {
+  const red = p.reductionId ? String(p.reductionId) : '';
   if (p.sourceRecordId) {
-    return sha256Hex(`PHOT|${originObjectId}|${sourceCode}|id:${p.sourceRecordId}`);
+    return sha256Hex(`PHOT|${originObjectId}|${sourceCode}|id:${p.sourceRecordId}|red:${red}`);
   }
   const mjd = Number(p.observedMjd).toFixed(5);
   const mag = p.mag !== null && p.mag !== undefined ? Number(p.mag).toFixed(4) : 'null';
   const err = p.magErr !== null && p.magErr !== undefined ? Number(p.magErr).toFixed(4) : 'null';
   const flux = p.fluxUjy !== null && p.fluxUjy !== undefined ? Number(p.fluxUjy).toFixed(4) : 'null';
-  return sha256Hex(`PHOT|${originObjectId}|${sourceCode}|${p.survey || ''}|${p.instrument || ''}|${mjd}|${p.band || ''}|${mag}|${err}|${flux}`);
+  return sha256Hex(`PHOT|${originObjectId}|${sourceCode}|${p.survey || ''}|${p.instrument || ''}|${p.exposureKey || ''}|${red}|${mjd}|${p.band || ''}|${mag}|${err}|${flux}`);
 }
 
 function nonDetDedupeKey(originObjectId, sourceCode, n) {
+  const red = n.reductionId ? String(n.reductionId) : '';
   if (n.sourceRecordId) {
-    return sha256Hex(`NONDET|${originObjectId}|${sourceCode}|id:${n.sourceRecordId}`);
+    return sha256Hex(`NONDET|${originObjectId}|${sourceCode}|id:${n.sourceRecordId}|red:${red}`);
   }
   const mjd = Number(n.observedMjd).toFixed(5);
   const lim = Number(n.limitMag).toFixed(4);
-  return sha256Hex(`NONDET|${originObjectId}|${sourceCode}|${n.survey || ''}|${n.instrument || ''}|${mjd}|${n.band || ''}|${lim}`);
+  return sha256Hex(`NONDET|${originObjectId}|${sourceCode}|${n.survey || ''}|${n.instrument || ''}|${n.exposureKey || ''}|${red}|${mjd}|${n.band || ''}|${lim}`);
 }
 
 function specDedupeKey(originObjectId, sourceCode, s) {
@@ -71,12 +74,14 @@ function normalizeBroadSnClass(raw) {
   return s;
 }
 
+function resolvePubSource(tri, explicitPubSource) {
+  if (tri.published_at_status !== 'KNOWN') return 'UNKNOWN';
+  return explicitPubSource || 'EXPLICIT_UPSTREAM_TIMESTAMP';
+}
+
 /**
- * High-throughput PostgreSQL Bulk Importer & Deterministic Conflict Detector.
- *
- * Uses transactional PostgreSQL multi-row ingestion (NOT per-row HTTP through :3050)
- * while preserving full RSM batch provenance (CYCLO_BULK_ARCHIVE_IMPORT / CYCLO_CONTINUOUS_OBSERVE),
- * Amendment D delivery_receipt idempotency, and Amendment C PostgreSQL immutability triggers.
+ * High-throughput PostgreSQL Bulk Importer, Scientific Conflict Classifier,
+ * Retrieval Status Tracker, and Durable Source Cursor Manager.
  */
 export class BulkImporter {
   constructor({ adminPool, schemaName, rsmClient, cycloRunner, identityResolver }) {
@@ -110,7 +115,6 @@ export class BulkImporter {
       entityId = ent.id;
     }
 
-    // Ensure FormTemplate L0 anchor
     let formTemplateId;
     const ftRes = await this.adminPool.query(
       `SELECT ei.id FROM "${this.schemaName}".elementum_instance ei
@@ -130,7 +134,6 @@ export class BulkImporter {
       formTemplateId = ft.id;
     }
 
-    // Ensure all ObservationSource S2 records
     const sourcesByCode = new Map();
     for (const src of DEFAULT_OBSERVATION_SOURCES) {
       const key = `${src.source_code}:v${src.config_version}`;
@@ -158,6 +161,12 @@ export class BulkImporter {
   /**
    * Import a batch of normalized Observatory bundles in PostgreSQL inside a single
    * native RSM Cyclo (`CYCLO_BULK_ARCHIVE_IMPORT` or `CYCLO_CONTINUOUS_OBSERVE`).
+   *
+   * Correctly distinguishes:
+   *   - COMPLETE_WITH_DATA (gap_detected = false)
+   *   - COMPLETE_EMPTY     (source succeeded with 0 rows -> gap_detected = FALSE!)
+   *   - PARTIAL_TRUNCATED  (returned >= requestedLimit -> gap_detected = TRUE!)
+   *   - FAILED_ERROR       (upstream error -> gap_detected = TRUE!)
    */
   async importBundles({
     sourceCode,
@@ -167,7 +176,13 @@ export class BulkImporter {
     survey = null,
     windowStartAt = null,
     windowEndAt = null,
-    gapDetected = false,
+    retrievalStatus = null,
+    requestedLimit = null,
+    upstreamReturned = null,
+    cursorName = 'default',
+    cursorBefore = null,
+    cursorAfter = null,
+    gapDetected = null,
     gapReason = null,
     allowSourceBackedMerge = true,
   }) {
@@ -175,7 +190,6 @@ export class BulkImporter {
     const src = boot.sourcesByCode.get(sourceCode);
     if (!src) throw new Error(`Unknown ObservationSource: ${sourceCode}`);
 
-    // Amendment D receiving-side idempotency
     const receiptCheck = await this.adminPool.query(
       `SELECT capture_record_id, item_count FROM "${this.schemaName}".delivery_receipt
        WHERE source_id = $1 AND delivery_idempotency_key = $2`,
@@ -190,6 +204,26 @@ export class BulkImporter {
         previousCount: receiptCheck.rows[0].item_count,
       };
     }
+
+    const effUpstreamReturned = upstreamReturned !== null ? Number(upstreamReturned) : bundles.length;
+    let effStatus = retrievalStatus;
+    if (!effStatus) {
+      if (requestedLimit !== null && Number(requestedLimit) > 0 && effUpstreamReturned >= Number(requestedLimit)) {
+        effStatus = 'PARTIAL_TRUNCATED';
+      } else if (effUpstreamReturned === 0) {
+        effStatus = 'COMPLETE_EMPTY';
+      } else {
+        effStatus = 'COMPLETE_WITH_DATA';
+      }
+    }
+    const effGap = gapDetected !== null
+      ? Boolean(gapDetected)
+      : (effStatus === 'PARTIAL_TRUNCATED' || effStatus === 'FAILED_ERROR');
+    const effGapReason = gapReason || (
+      effStatus === 'PARTIAL_TRUNCATED'
+        ? `Incomplete pagination: upstream returned ${effUpstreamReturned} rows matching requested limit ${requestedLimit}`
+        : (effStatus === 'FAILED_ERROR' ? `Source retrieval failed for ${sourceCode}` : null)
+    );
 
     const cycloName = ingestMode === 'LIVE' ? 'CYCLO_CONTINUOUS_OBSERVE' : 'CYCLO_BULK_ARCHIVE_IMPORT';
     const attemptKey = `att_${crypto.randomUUID().slice(0, 12)}`;
@@ -212,6 +246,8 @@ export class BulkImporter {
       hostAssociationsAdded: 0,
       duplicatesSkipped: 0,
       conflictsDetected: 0,
+      retrievalStatus: effStatus,
+      gapDetected: effGap,
       objectIds: [],
     };
 
@@ -257,6 +293,8 @@ export class BulkImporter {
         beforePraxis: async () => {
           const client = await this.adminPool.connect();
           const touchedCanonicalIds = new Set();
+          let maxMjdSeen = null;
+          let maxPubSeen = null;
           try {
             await client.query('BEGIN');
 
@@ -264,7 +302,6 @@ export class BulkImporter {
               if (!b || !b.target) continue;
               stats.targetsSeen += 1;
 
-              // Phase 1: Resolve canonical identity (NEVER auto-merge on coordinates alone!)
               const idRes = await this.identityResolver.resolveOrCreateObject(
                 {
                   ...b.target,
@@ -284,35 +321,36 @@ export class BulkImporter {
 
               const srcCode = b.sourceCode || sourceCode;
 
-              // Bulk insert PhotometricObservation rows
               if (Array.isArray(b.photometry) && b.photometry.length > 0) {
+                for (const p of b.photometry) {
+                  if (Number.isFinite(Number(p.observedMjd)) && (maxMjdSeen === null || Number(p.observedMjd) > maxMjdSeen)) {
+                    maxMjdSeen = Number(p.observedMjd);
+                  }
+                  if (p.publishedAt && (!maxPubSeen || p.publishedAt > maxPubSeen)) maxPubSeen = p.publishedAt;
+                }
                 const { inserted, skipped } = await this._bulkInsertPhotometry(client, objectId, srcCode, captureRecordInst.id, b.photometry);
                 stats.photometryAdded += inserted;
                 stats.duplicatesSkipped += skipped;
               }
 
-              // Bulk insert NonDetection rows
               if (Array.isArray(b.nonDetections) && b.nonDetections.length > 0) {
                 const { inserted, skipped } = await this._bulkInsertNonDetections(client, objectId, srcCode, captureRecordInst.id, b.nonDetections);
                 stats.nonDetectionsAdded += inserted;
                 stats.duplicatesSkipped += skipped;
               }
 
-              // Bulk insert SpectroscopicObservation rows
               if (Array.isArray(b.spectra) && b.spectra.length > 0) {
                 const { inserted, skipped } = await this._bulkInsertSpectra(client, objectId, srcCode, captureRecordInst.id, b.spectra);
                 stats.spectraAdded += inserted;
                 stats.duplicatesSkipped += skipped;
               }
 
-              // Bulk insert Classification rows (append-only, NEVER overwrites history!)
               if (Array.isArray(b.classifications) && b.classifications.length > 0) {
                 const { inserted, skipped } = await this._bulkInsertClassifications(client, objectId, srcCode, captureRecordInst.id, b.classifications);
                 stats.classificationsAdded += inserted;
                 stats.duplicatesSkipped += skipped;
               }
 
-              // Bulk insert HostAssociation rows
               if (Array.isArray(b.hostAssociations) && b.hostAssociations.length > 0) {
                 const { inserted, skipped } = await this._bulkInsertHosts(client, objectId, srcCode, captureRecordInst.id, b.hostAssociations);
                 stats.hostAssociationsAdded += inserted;
@@ -320,7 +358,6 @@ export class BulkImporter {
               }
             }
 
-            // Phase 4: Deterministic conflict detection on touched objects (zero inference!)
             for (const cid of touchedCanonicalIds) {
               stats.conflictsDetected += await this._detectConflictsForObject(client, cid);
             }
@@ -333,7 +370,22 @@ export class BulkImporter {
               stats.classificationsAdded +
               stats.hostAssociationsAdded;
 
-            // Record Amendment D delivery_receipt inside the same transaction
+            // Update durable per-source cursor atomically inside the same transaction
+            await client.query(
+              `INSERT INTO public.obs_source_cursors
+                 (project_schema, source_code, cursor_name, last_cursor_value, last_observed_mjd,
+                  last_published_at, imported_total_count, last_retrieval_status, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+               ON CONFLICT (project_schema, source_code, cursor_name) DO UPDATE
+               SET last_cursor_value = COALESCE(EXCLUDED.last_cursor_value, public.obs_source_cursors.last_cursor_value),
+                   last_observed_mjd = GREATEST(COALESCE(public.obs_source_cursors.last_observed_mjd, -1e9), COALESCE(EXCLUDED.last_observed_mjd, -1e9)),
+                   last_published_at = GREATEST(COALESCE(public.obs_source_cursors.last_published_at, '1900-01-01T00:00:00Z'::timestamptz), COALESCE(EXCLUDED.last_published_at, '1900-01-01T00:00:00Z'::timestamptz)),
+                   imported_total_count = public.obs_source_cursors.imported_total_count + EXCLUDED.imported_total_count,
+                   last_retrieval_status = EXCLUDED.last_retrieval_status,
+                   updated_at = now()`,
+              [this.schemaName, sourceCode, cursorName, cursorAfter || null, maxMjdSeen, maxPubSeen, totalAdded, effStatus]
+            );
+
             await client.query(
               `INSERT INTO "${this.schemaName}".delivery_receipt
                  (source_id, delivery_idempotency_key, attempt_key, capture_record_id, item_count)
@@ -358,9 +410,10 @@ export class BulkImporter {
             stats.hostAssociationsAdded;
 
           await this.rsmClient.updateProperties('SurveyIngestAttempt', attemptInst.id, {
-            status: 'INGESTED',
+            status: effStatus === 'FAILED_ERROR' ? 'FAILED' : 'INGESTED',
             records_added: totalAdded,
-            step_marker: 'COMMITTED',
+            error_detail: effStatus === 'FAILED_ERROR' ? effGapReason : null,
+            step_marker: effStatus === 'FAILED_ERROR' ? 'FAILED' : 'COMMITTED',
           });
         },
         sourceInstanceId: () => captureRecordInst.id,
@@ -374,8 +427,6 @@ export class BulkImporter {
             stats.spectraAdded +
             stats.classificationsAdded +
             stats.hostAssociationsAdded;
-          const effGap = Boolean(gapDetected || (ingestMode === 'LIVE' && bundles.length === 0));
-          const effGapReason = gapReason || (effGap ? `Zero records returned during ${ingestMode} poll for ${sourceCode}` : null);
 
           coverageInst = await this.rsmClient.createInstance(
             'ObservationCoverage',
@@ -403,8 +454,9 @@ export class BulkImporter {
             `INSERT INTO public.obs_coverage
                (project_schema, coverage_key, source_code, survey, window_start_at, window_end_at,
                 targets_seen, records_ingested, duplicates_skipped, conflicts_detected,
-                gap_detected, gap_reason, batch_capture_record_id, rsm_instance_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+                gap_detected, gap_reason, retrieval_status, requested_limit, upstream_returned,
+                cursor_before, cursor_after, batch_capture_record_id, rsm_instance_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
              ON CONFLICT (project_schema, coverage_key) DO NOTHING`,
             [
               this.schemaName,
@@ -419,6 +471,11 @@ export class BulkImporter {
               stats.conflictsDetected,
               effGap,
               effGapReason,
+              effStatus,
+              requestedLimit !== null ? Number(requestedLimit) : null,
+              effUpstreamReturned,
+              cursorBefore || null,
+              cursorAfter || null,
               captureRecordInst.id,
               coverageInst.id,
             ]
@@ -439,18 +496,18 @@ export class BulkImporter {
       attemptId: attemptInst.id,
       captureRecordId: captureRecordInst.id,
       coverageKey,
+      retrievalStatus: effStatus,
+      gapDetected: effGap,
       stats,
       cyclo,
     };
   }
 
-  /**
-   * Bulk-import an AstroCats directory tree (e.g., sne-pre-1990..sne-2025-2029) in configurable chunks.
-   */
-  async importAstrocatsDirectory(dirPath, { maxFiles = Infinity, chunkSize = 50, sourceCode = 'astrocats' } = {}) {
+  async importAstrocatsDirectory(dirPath, { maxFiles = Infinity, chunkSize = 50, sourceCode = 'astrocats', failAfterChunk = null } = {}) {
     const jsonFiles = [];
     const walk = async (dir) => {
       const entries = await fs.readdir(dir, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const e of entries) {
         if (jsonFiles.length >= maxFiles) return;
         const full = path.join(dir, e.name);
@@ -471,6 +528,7 @@ export class BulkImporter {
       filesParsed: 0,
       filesFailed: 0,
       chunksCommitted: 0,
+      chunksSkippedAlreadyIngested: 0,
       targetsCreated: 0,
       photometryAdded: 0,
       nonDetectionsAdded: 0,
@@ -482,6 +540,11 @@ export class BulkImporter {
     };
 
     for (let i = 0; i < jsonFiles.length; i += chunkSize) {
+      const chunkIdx = Math.floor(i / chunkSize);
+      if (failAfterChunk !== null && chunkIdx === failAfterChunk) {
+        throw new Error(`SIMULATED_INTERRUPTION_AT_CHUNK_${chunkIdx}`);
+      }
+
       const slice = jsonFiles.slice(i, i + chunkSize);
       const bundles = [];
       for (const fp of slice) {
@@ -510,17 +573,24 @@ export class BulkImporter {
         idempotencyKey: chunkKey,
         ingestMode: 'HISTORICAL_BULK',
         survey: 'AstroCats-Archive',
+        cursorName: `dir:${path.basename(dirPath)}`,
+        cursorBefore: String(i),
+        cursorAfter: String(i + slice.length),
       });
-      summary.chunksCommitted += 1;
-      if (!res.alreadyIngested && res.stats) {
-        summary.targetsCreated += res.stats.targetsCreated;
-        summary.photometryAdded += res.stats.photometryAdded;
-        summary.nonDetectionsAdded += res.stats.nonDetectionsAdded;
-        summary.spectraAdded += res.stats.spectraAdded;
-        summary.classificationsAdded += res.stats.classificationsAdded;
-        summary.hostAssociationsAdded += res.stats.hostAssociationsAdded;
-        summary.duplicatesSkipped += res.stats.duplicatesSkipped;
-        summary.conflictsDetected += res.stats.conflictsDetected;
+      if (res.alreadyIngested) {
+        summary.chunksSkippedAlreadyIngested += 1;
+      } else {
+        summary.chunksCommitted += 1;
+        if (res.stats) {
+          summary.targetsCreated += res.stats.targetsCreated;
+          summary.photometryAdded += res.stats.photometryAdded;
+          summary.nonDetectionsAdded += res.stats.nonDetectionsAdded;
+          summary.spectraAdded += res.stats.spectraAdded;
+          summary.classificationsAdded += res.stats.classificationsAdded;
+          summary.hostAssociationsAdded += res.stats.hostAssociationsAdded;
+          summary.duplicatesSkipped += res.stats.duplicatesSkipped;
+          summary.conflictsDetected += res.stats.conflictsDetected;
+        }
       }
     }
 
@@ -530,7 +600,7 @@ export class BulkImporter {
   async _bulkInsertPhotometry(client, originObjectId, sourceCode, captureRecordId, rows) {
     let inserted = 0;
     let skipped = 0;
-    const CHUNK = 200;
+    const CHUNK = 150;
     for (let i = 0; i < rows.length; i += CHUNK) {
       const slice = rows.slice(i, i + CHUNK);
       const values = [];
@@ -548,9 +618,11 @@ export class BulkImporter {
         const dKey = photDedupeKey(originObjectId, sourceCode, r);
         const rawStr = JSON.stringify(r.rawJson || r);
         const sha = sha256Hex(rawStr);
+        const pubSource = resolvePubSource(tri, r.publishedAtSource);
+        const provLayer = r.provenanceLayer || 'SURVEY_ORIGINAL';
 
         placeholders.push(
-          `($${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++})`
+          `(${Array.from({ length: 31 }, () => `$${pIdx++}`).join(',')})`
         );
         values.push(
           this.schemaName, dKey, originObjectId, sourceCode, r.sourceRecordId || null,
@@ -558,8 +630,9 @@ export class BulkImporter {
           String(r.band || 'unknown'), r.magSystem || null,
           r.mag ?? null, r.magErr ?? null, r.fluxUjy ?? null, r.fluxErrUjy ?? null, r.zeropoint ?? null,
           Boolean(r.isForcedPhot), r.sgscore1 ?? null, r.drb ?? null, r.sourceCitation || null,
-          tri.observed_mjd, tri.observed_at, tri.published_at, tri.published_at_status, tri.ingested_at,
-          rawStr, sha, captureRecordId
+          tri.observed_mjd, tri.observed_at, tri.published_at, tri.published_at_status,
+          pubSource, provLayer, r.exposureKey || null, r.reductionId || null,
+          tri.ingested_at, rawStr, sha, captureRecordId
         );
       }
 
@@ -570,8 +643,9 @@ export class BulkImporter {
             survey, telescope, instrument, band, mag_system,
             mag, mag_err, flux_ujy, flux_err_ujy, zeropoint,
             is_forced_phot, sgscore1, drb, source_citation,
-            observed_mjd, observed_at, published_at, published_at_status, ingested_at,
-            raw_json, payload_sha256, batch_capture_record_id)
+            observed_mjd, observed_at, published_at, published_at_status,
+            published_at_source, provenance_layer, exposure_key, reduction_id,
+            ingested_at, raw_json, payload_sha256, batch_capture_record_id)
          VALUES ${placeholders.join(',')}
          ON CONFLICT (project_schema, dedupe_key) DO NOTHING`,
         values
@@ -585,7 +659,7 @@ export class BulkImporter {
   async _bulkInsertNonDetections(client, originObjectId, sourceCode, captureRecordId, rows) {
     let inserted = 0;
     let skipped = 0;
-    const CHUNK = 200;
+    const CHUNK = 150;
     for (let i = 0; i < rows.length; i += CHUNK) {
       const slice = rows.slice(i, i + CHUNK);
       const values = [];
@@ -606,17 +680,18 @@ export class BulkImporter {
         const dKey = nonDetDedupeKey(originObjectId, sourceCode, r);
         const rawStr = JSON.stringify(r.rawJson || r);
         const sha = sha256Hex(rawStr);
+        const pubSource = resolvePubSource(tri, r.publishedAtSource);
+        const provLayer = r.provenanceLayer || 'SURVEY_ORIGINAL';
 
-        placeholders.push(
-          `($${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++},$${pIdx++})`
-        );
+        placeholders.push(`(${Array.from({ length: 26 }, () => `$${pIdx++}`).join(',')})`);
         values.push(
           this.schemaName, dKey, originObjectId, sourceCode, r.sourceRecordId || null,
           String(r.survey || sourceCode), r.telescope || null, r.instrument || null,
           String(r.band || 'unknown'), r.magSystem || null,
           Number(r.limitMag), r.limitSigma ?? null, Boolean(r.isForcedPhot), r.sourceCitation || null,
-          tri.observed_mjd, tri.observed_at, tri.published_at, tri.published_at_status, tri.ingested_at,
-          rawStr, sha, captureRecordId
+          tri.observed_mjd, tri.observed_at, tri.published_at, tri.published_at_status,
+          pubSource, provLayer, r.exposureKey || null, r.reductionId || null,
+          tri.ingested_at, rawStr, sha, captureRecordId
         );
       }
 
@@ -626,8 +701,9 @@ export class BulkImporter {
            (project_schema, dedupe_key, origin_object_id, source_code, source_record_id,
             survey, telescope, instrument, band, mag_system,
             limit_mag, limit_sigma, is_forced_phot, source_citation,
-            observed_mjd, observed_at, published_at, published_at_status, ingested_at,
-            raw_json, payload_sha256, batch_capture_record_id)
+            observed_mjd, observed_at, published_at, published_at_status,
+            published_at_source, provenance_layer, exposure_key, reduction_id,
+            ingested_at, raw_json, payload_sha256, batch_capture_record_id)
          VALUES ${placeholders.join(',')}
          ON CONFLICT (project_schema, dedupe_key) DO NOTHING`,
         values
@@ -652,6 +728,8 @@ export class BulkImporter {
       const rawStr = JSON.stringify(r.rawJson || {});
       const dataStr = JSON.stringify(r.dataJson || []);
       const sha = sha256Hex({ meta: rawStr, nPoints: r.nPoints || 0 });
+      const pubSource = resolvePubSource(tri, r.publishedAtSource);
+      const provLayer = r.provenanceLayer || 'SURVEY_ORIGINAL';
 
       const res = await client.query(
         `INSERT INTO public.obs_spectra
@@ -659,8 +737,9 @@ export class BulkImporter {
             survey, telescope, instrument, filename, observer, reducer,
             wavelength_min, wavelength_max, wavelength_unit, flux_unit, n_points, redshift,
             data_json, source_citation, observed_mjd, observed_at,
-            published_at, published_at_status, ingested_at, raw_json, payload_sha256, batch_capture_record_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
+            published_at, published_at_status, published_at_source, provenance_layer,
+            ingested_at, raw_json, payload_sha256, batch_capture_record_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
          ON CONFLICT (project_schema, dedupe_key) DO NOTHING`,
         [
           this.schemaName, dKey, originObjectId, sourceCode, r.sourceRecordId || null,
@@ -669,8 +748,8 @@ export class BulkImporter {
           r.wavelengthMin ?? null, r.wavelengthMax ?? null, r.wavelengthUnit || null,
           r.fluxUnit || null, Number(r.nPoints || 0), r.redshift ?? null,
           dataStr, r.sourceCitation || null, tri.observed_mjd, tri.observed_at,
-          tri.published_at, tri.published_at_status, tri.ingested_at,
-          rawStr, sha, captureRecordId,
+          tri.published_at, tri.published_at_status, pubSource, provLayer,
+          tri.ingested_at, rawStr, sha, captureRecordId,
         ]
       );
       if (res.rowCount > 0) inserted += 1;
@@ -693,14 +772,17 @@ export class BulkImporter {
       const dKey = classDedupeKey(originObjectId, sourceCode, r);
       const rawStr = JSON.stringify(r.rawJson || r);
       const sha = sha256Hex(rawStr);
+      const pubSource = resolvePubSource(tri, r.publishedAtSource);
+      const provLayer = r.provenanceLayer || (r.classificationKind === 'PHOTOMETRIC_BROKER' ? 'BROKER_DERIVED_ML' : 'EXTERNAL_CATALOG_JOIN');
 
       const res = await client.query(
         `INSERT INTO public.obs_classifications
            (project_schema, dedupe_key, origin_object_id, source_code, source_record_id,
             claimed_class, classification_kind, classifier_name, classifier_version,
             probability, redshift, source_citation, observed_mjd, observed_at,
-            published_at, published_at_status, ingested_at, raw_json, payload_sha256, batch_capture_record_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+            published_at, published_at_status, published_at_source, provenance_layer,
+            ingested_at, raw_json, payload_sha256, batch_capture_record_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
          ON CONFLICT (project_schema, dedupe_key) DO NOTHING`,
         [
           this.schemaName, dKey, originObjectId, sourceCode, r.sourceRecordId || null,
@@ -708,8 +790,8 @@ export class BulkImporter {
           String(r.classifierName || sourceCode), r.classifierVersion || null,
           r.probability ?? null, r.redshift ?? null, r.sourceCitation || null,
           tri.observed_mjd, tri.observed_at,
-          tri.published_at, tri.published_at_status, tri.ingested_at,
-          rawStr, sha, captureRecordId,
+          tri.published_at, tri.published_at_status, pubSource, provLayer,
+          tri.ingested_at, rawStr, sha, captureRecordId,
         ]
       );
       if (res.rowCount > 0) inserted += 1;
@@ -730,15 +812,17 @@ export class BulkImporter {
       const dKey = hostDedupeKey(originObjectId, sourceCode, r);
       const rawStr = JSON.stringify(r.rawJson || r);
       const sha = sha256Hex(rawStr);
+      const pubSource = resolvePubSource(tri, r.publishedAtSource);
+      const provLayer = r.provenanceLayer || 'EXTERNAL_CATALOG_JOIN';
 
       const res = await client.query(
         `INSERT INTO public.obs_host_associations
            (project_schema, dedupe_key, origin_object_id, source_code, source_record_id,
             host_name, host_ra_deg, host_dec_deg, angular_sep_arcsec, physical_sep_kpc,
             host_redshift, direct_dist_mpc, sherlock_class, association_probability,
-            source_citation, observed_at, published_at, published_at_status, ingested_at,
-            raw_json, payload_sha256, batch_capture_record_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+            source_citation, observed_at, published_at, published_at_status,
+            published_at_source, provenance_layer, ingested_at, raw_json, payload_sha256, batch_capture_record_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
          ON CONFLICT (project_schema, dedupe_key) DO NOTHING`,
         [
           this.schemaName, dKey, originObjectId, sourceCode, r.sourceRecordId || null,
@@ -747,8 +831,8 @@ export class BulkImporter {
           r.hostRedshift ?? null, r.directDistMpc ?? null,
           r.sherlockClass || null, r.associationProbability ?? null,
           r.sourceCitation || null, tri.observed_at,
-          tri.published_at, tri.published_at_status, tri.ingested_at,
-          rawStr, sha, captureRecordId,
+          tri.published_at, tri.published_at_status, pubSource, provLayer,
+          tri.ingested_at, rawStr, sha, captureRecordId,
         ]
       );
       if (res.rowCount > 0) inserted += 1;
@@ -758,21 +842,28 @@ export class BulkImporter {
   }
 
   /**
-   * Phase 4: Deterministic conflict detection (zero inference):
-   *   1. Photometry discrepancy: two independent measurements in the same band within 0.05 d differing by > 0.35 mag.
-   *   2. Classification disagreement: two spectroscopic / TNS / catalog assertions claiming incompatible broad SN types (e.g. Ia vs II).
+   * Scientific Conflict Classifier:
+   *   Distinguishes CANDIDATE_DISCREPANCY (e.g. different mag system AB vs Vega, different instrument/filter
+   *   response curve, missing uncertainties, forced vs alert phot) from ESTABLISHED_CONTRADICTION
+   *   (same known mag_system + same instrument/survey + finite uncertainties + >5-sigma and >0.35 mag offset,
+   *   OR incompatible spectroscopic classifications).
    */
   async _detectConflictsForObject(client, canonicalObjectId) {
     const clusterIds = await this.identityResolver.getClusterObjectIds(canonicalObjectId, client);
     if (clusterIds.length === 0) return 0;
     let detected = 0;
 
-    // 1. Photometry magnitude discrepancies
     const photConflicts = await client.query(
       `SELECT a.obs_id AS id_a, b.obs_id AS id_b,
               a.source_code AS src_a, b.source_code AS src_b,
+              a.survey AS survey_a, b.survey AS survey_b,
+              a.instrument AS inst_a, b.instrument AS inst_b,
+              a.mag_system AS sys_a, b.mag_system AS sys_b,
+              a.is_forced_phot AS forced_a, b.is_forced_phot AS forced_b,
               a.band, a.observed_mjd AS mjd_a, b.observed_mjd AS mjd_b,
-              a.mag AS mag_a, b.mag AS mag_b, ABS(a.mag - b.mag) AS delta_mag
+              a.mag AS mag_a, b.mag AS mag_b,
+              a.mag_err AS err_a, b.mag_err AS err_b,
+              ABS(a.mag - b.mag) AS delta_mag
        FROM public.obs_photometry a
        JOIN public.obs_photometry b
          ON a.project_schema = b.project_schema
@@ -781,7 +872,7 @@ export class BulkImporter {
         AND ABS(a.observed_mjd - b.observed_mjd) <= 0.05
         AND a.mag IS NOT NULL AND b.mag IS NOT NULL
         AND ABS(a.mag - b.mag) > 0.35
-        AND (a.source_code <> b.source_code OR COALESCE(a.survey,'') <> COALESCE(b.survey,''))
+        AND (a.source_code <> b.source_code OR COALESCE(a.survey,'') <> COALESCE(b.survey,'') OR COALESCE(a.reduction_id,'') <> COALESCE(b.reduction_id,''))
        WHERE a.project_schema = $1
          AND a.origin_object_id = ANY($2::uuid[])
          AND b.origin_object_id = ANY($2::uuid[])
@@ -790,23 +881,54 @@ export class BulkImporter {
     );
 
     for (const c of photConflicts.rows) {
+      const confounders = [];
+      if (!c.sys_a || !c.sys_b || String(c.sys_a).toLowerCase() !== String(c.sys_b).toLowerCase()) {
+        confounders.push('DIFFERENT_OR_UNKNOWN_MAG_SYSTEM');
+      }
+      if (String(c.survey_a || '').toLowerCase() !== String(c.survey_b || '').toLowerCase() ||
+          String(c.inst_a || '').toLowerCase() !== String(c.inst_b || '').toLowerCase()) {
+        confounders.push('DIFFERENT_INSTRUMENT_FILTER_CURVE');
+      }
+      if (Boolean(c.forced_a) !== Boolean(c.forced_b)) {
+        confounders.push('DIFFERENT_PHOTOMETRY_METHOD');
+      }
+
+      let sigmaSep = null;
+      if (Number.isFinite(Number(c.err_a)) && Number.isFinite(Number(c.err_b)) && (Number(c.err_a) > 0 || Number(c.err_b) > 0)) {
+        const combErr = Math.sqrt(Number(c.err_a) ** 2 + Number(c.err_b) ** 2);
+        sigmaSep = combErr > 0 ? Number(c.delta_mag) / combErr : null;
+        if (sigmaSep !== null && sigmaSep < 5.0) confounders.push('WITHIN_5SIGMA_UNCERTAINTY');
+      } else {
+        confounders.push('MISSING_MEASUREMENT_UNCERTAINTY');
+      }
+
+      const severity = confounders.length === 0 ? 'ESTABLISHED_CONTRADICTION' : 'CANDIDATE_DISCREPANCY';
       const cKey = sha256Hex(`PHOT_CONF|${c.id_a}|${c.id_b}`);
       const ins = await client.query(
         `INSERT INTO public.obs_conflicts
            (project_schema, conflict_key, canonical_object_id, conflict_kind,
+            conflict_severity, confounders_json,
             record_a_id, record_b_id, source_a, source_b, delta_metric, detail_json)
-         VALUES ($1,$2,$3,'PHOTOMETRY_MAG_DISCREPANCY',$4,$5,$6,$7,$8,$9)
+         VALUES ($1,$2,$3,'PHOTOMETRY_MAG_DISCREPANCY',$4,$5,$6,$7,$8,$9,$10,$11)
          ON CONFLICT (project_schema, conflict_key) DO NOTHING`,
         [
           this.schemaName, cKey, canonicalObjectId,
+          severity, JSON.stringify(confounders),
           c.id_a, c.id_b, c.src_a, c.src_b, c.delta_mag,
-          JSON.stringify({ band: c.band, mjd_a: c.mjd_a, mjd_b: c.mjd_b, mag_a: c.mag_a, mag_b: c.mag_b }),
+          JSON.stringify({
+            band: c.band,
+            mjd_a: c.mjd_a, mjd_b: c.mjd_b,
+            mag_a: c.mag_a, mag_b: c.mag_b,
+            err_a: c.err_a, err_b: c.err_b,
+            sigma_separation: sigmaSep,
+            sys_a: c.sys_a, sys_b: c.sys_b,
+            survey_a: c.survey_a, survey_b: c.survey_b,
+          }),
         ]
       );
       detected += ins.rowCount;
     }
 
-    // 2. Authoritative classification disagreements (spectroscopic / TNS / catalog)
     const clsRes = await client.query(
       `SELECT classification_id, source_code, claimed_class, classification_kind, classifier_name
        FROM public.obs_classifications
@@ -823,15 +945,21 @@ export class BulkImporter {
         const broadB = normalizeBroadSnClass(rows[j].claimed_class);
         if (!broadB || broadA === broadB) continue;
         const [a, b] = rows[i].classification_id < rows[j].classification_id ? [rows[i], rows[j]] : [rows[j], rows[i]];
+        const bothSpec = a.classification_kind === 'SPECTROSCOPIC' && b.classification_kind === 'SPECTROSCOPIC';
+        const severity = bothSpec ? 'ESTABLISHED_CONTRADICTION' : 'CANDIDATE_DISCREPANCY';
+        const confounders = bothSpec ? [] : ['NON_SPECTROSCOPIC_OR_CATALOG_CLAIM'];
+
         const cKey = sha256Hex(`CLS_CONF|${a.classification_id}|${b.classification_id}`);
         const ins = await client.query(
           `INSERT INTO public.obs_conflicts
              (project_schema, conflict_key, canonical_object_id, conflict_kind,
+              conflict_severity, confounders_json,
               record_a_id, record_b_id, source_a, source_b, delta_metric, detail_json)
-           VALUES ($1,$2,$3,'CLASSIFICATION_DISAGREEMENT',$4,$5,$6,$7,1.0,$8)
+           VALUES ($1,$2,$3,'CLASSIFICATION_DISAGREEMENT',$4,$5,$6,$7,$8,$9,1.0,$10)
            ON CONFLICT (project_schema, conflict_key) DO NOTHING`,
           [
             this.schemaName, cKey, canonicalObjectId,
+            severity, JSON.stringify(confounders),
             a.classification_id, b.classification_id, a.source_code, b.source_code,
             JSON.stringify({ class_a: a.claimed_class, class_b: b.claimed_class, broad_a: broadA, broad_b: broadB }),
           ]

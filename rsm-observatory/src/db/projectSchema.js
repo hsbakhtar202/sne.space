@@ -10,20 +10,16 @@ export async function createObservatoryProjectSchema(adminPool, { slug = 'sne_ob
   try {
     await client.query('BEGIN');
 
-    let devId;
+    await client.query(
+      `INSERT INTO public.developers (id, email, password_hash, name, api_key)
+       VALUES ($1, 'system@sne.space', 'DISABLED', 'SNE Observatory System', $2)
+       ON CONFLICT (email) DO NOTHING`,
+      [crypto.randomUUID(), crypto.randomBytes(24).toString('hex')]
+    );
     const existingDev = await client.query(
       "SELECT id FROM public.developers WHERE email = 'system@sne.space'"
     );
-    if (existingDev.rows.length > 0) {
-      devId = existingDev.rows[0].id;
-    } else {
-      devId = crypto.randomUUID();
-      await client.query(
-        `INSERT INTO public.developers (id, email, password_hash, name, api_key)
-         VALUES ($1, 'system@sne.space', 'DISABLED', 'SNE Observatory System', $2)`,
-        [devId, crypto.randomBytes(24).toString('hex')]
-      );
-    }
+    const devId = existingDev.rows[0].id;
 
     const existingProj = await client.query(
       'SELECT id, slug FROM public.projects WHERE slug = $1',

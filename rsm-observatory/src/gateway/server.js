@@ -82,12 +82,14 @@ export function createGatewayApp({
 
   app.post('/v1/identity/merge', async (req, res) => {
     try {
-      const { sourceObjectId, targetObjectId, sourceCode, evidenceType, reason, evidenceJson } = req.body || {};
+      const { sourceObjectId, targetObjectId, sourceCode, evidenceType, reason, evidenceJson, publishedAt, publishedAtSource } = req.body || {};
       const out = await identityResolver.mergeObjects(sourceObjectId, targetObjectId, {
         sourceCode: sourceCode || 'operator',
         evidenceType: evidenceType || 'OPERATOR_MERGE',
         reason: reason || 'Explicit identity merge',
         evidenceJson: evidenceJson || {},
+        publishedAt: publishedAt || null,
+        publishedAtSource: publishedAtSource || null,
       });
       res.json(out);
     } catch (err) {
@@ -138,7 +140,11 @@ export function createGatewayApp({
       const asOf = String(req.query.as_of || '').trim();
       if (!asOf) return res.status(400).json({ error: 'Query parameter as_of (ISO-8601 UTC) is required' });
       const policy = req.query.unknown_policy === 'INCLUDE_BY_OBSERVED_AT' ? 'INCLUDE_BY_OBSERVED_AT' : 'EXCLUDE';
-      const data = await replayEngine.replayObjectAsOf(req.params.ref, asOf, { unknownPublishedPolicy: policy });
+      const pubSourcePolicy = req.query.pub_source_policy === 'STRICT_EXPLICIT_ONLY' ? 'STRICT_EXPLICIT_ONLY' : 'INCLUDE_ALERT_APPROX';
+      const data = await replayEngine.replayObjectAsOf(req.params.ref, asOf, {
+        unknownPublishedPolicy: policy,
+        publishedAtSourcePolicy: pubSourcePolicy,
+      });
       if (!data) return res.status(404).json({ error: 'Object not found' });
       res.json(data);
     } catch (err) {
@@ -155,9 +161,11 @@ export function createGatewayApp({
         .map((x) => Number(x.trim()))
         .filter((n) => Number.isFinite(n) && n >= 0);
       const policy = req.query.unknown_policy === 'INCLUDE_BY_OBSERVED_AT' ? 'INCLUDE_BY_OBSERVED_AT' : 'EXCLUDE';
+      const pubSourcePolicy = req.query.pub_source_policy === 'STRICT_EXPLICIT_ONLY' ? 'STRICT_EXPLICIT_ONLY' : 'INCLUDE_ALERT_APPROX';
       const data = await replayEngine.replayObjectHorizons(req.params.ref, {
         horizonsHours: horizonsHours.length ? horizonsHours : [1, 6, 24, 72, 168, 336],
         unknownPublishedPolicy: policy,
+        publishedAtSourcePolicy: pubSourcePolicy,
       });
       if (!data) return res.status(404).json({ error: 'Object not found' });
       res.json(data);
@@ -339,6 +347,18 @@ export function createGatewayApp({
         [schemaName, limit]
       );
       res.json({ count: rows.rows.length, coverage: rows.rows });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/v1/cursors', async (_req, res) => {
+    try {
+      const rows = await adminPool.query(
+        `SELECT * FROM public.obs_source_cursors WHERE project_schema = $1 ORDER BY updated_at DESC`,
+        [schemaName]
+      );
+      res.json({ count: rows.rows.length, cursors: rows.rows });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }

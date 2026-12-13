@@ -17,7 +17,9 @@ export async function runMigrations(pool) {
 
   const client = await pool.connect();
   const applied = [];
+  const MIGRATION_LOCK_KEY = 72839104;
   try {
+    await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
     await client.query(`
       CREATE TABLE IF NOT EXISTS public.schema_migrations (
         version TEXT PRIMARY KEY,
@@ -55,6 +57,7 @@ export async function runMigrations(pool) {
     }
     return { applied, total: files.length };
   } finally {
+    await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]).catch(() => {});
     client.release();
   }
 }

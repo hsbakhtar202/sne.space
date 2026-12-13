@@ -94,11 +94,15 @@ export function parseAstrocatsJson(payload, { sourceCode = 'astrocats', fallback
     const citation = resolveCitation(p.source, sourceMap);
     // AstroCats photometry rows rarely carry a verified individual publication timestamp -> UNKNOWN
     const explicitPub = p.published_at || null;
+    const pubSource = explicitPub ? 'EXPLICIT_UPSTREAM_TIMESTAMP' : 'UNKNOWN';
+    const exposureKey = `${survey}:${mjd.toFixed(5)}:${band}`;
 
     if (isLimit) {
       if (mag === null) continue;
       nonDetections.push({
         sourceRecordId: p.candid ? String(p.candid) : null,
+        exposureKey,
+        reductionId: citation || null,
         survey,
         telescope,
         instrument,
@@ -111,12 +115,16 @@ export function parseAstrocatsJson(payload, { sourceCode = 'astrocats', fallback
         observedMjd: mjd,
         observedAt: mjdToIso(mjd),
         publishedAt: explicitPub,
+        publishedAtSource: pubSource,
+        provenanceLayer: 'CATALOG_ARCHIVE',
         rawJson: p,
       });
     } else {
       if (mag === null && fluxUjy === null) continue;
       photometry.push({
         sourceRecordId: p.candid ? String(p.candid) : null,
+        exposureKey,
+        reductionId: citation || null,
         survey,
         telescope,
         instrument,
@@ -134,6 +142,8 @@ export function parseAstrocatsJson(payload, { sourceCode = 'astrocats', fallback
         observedMjd: mjd,
         observedAt: mjdToIso(mjd),
         publishedAt: explicitPub,
+        publishedAtSource: pubSource,
+        provenanceLayer: 'CATALOG_ARCHIVE',
         rawJson: p,
       });
     }

@@ -17,9 +17,6 @@ function num(v) {
   return Number.isFinite(n) ? n : null;
 }
 
-/**
- * Pull one event JSON from sne.space and parse into a full tri-temporal Observatory bundle.
- */
 export async function fetchFromSneSpace(eventName, { baseUrl = process.env.SNE_SPACE_BASE_URL || 'https://sne.space', timeoutMs = 15000 } = {}) {
   const clean = String(eventName || '').trim().replace(/\s+/g, '');
   const url = `${baseUrl.replace(/\/$/, '')}/${encodeURIComponent(clean)}.json`;
@@ -35,26 +32,18 @@ export async function fetchFromSneSpace(eventName, { baseUrl = process.env.SNE_S
 }
 
 /**
- * Fetch EVERY individual historical ZTF alert packet for an object from Fink (/api/v1/objects).
- * Preserves per-alert photometry, per-alert broker probabilities (with alert publication timestamp),
- * Mangrove host associations, and marks retroactively-joined d:tns honestly as publishedAt = null (UNKNOWN).
+ * Parse raw Fink ZTF alert packet rows (from /api/v1/objects) into a strictly layered,
+ * schema-evolution-safe Observatory bundle:
+ *   - i:* fields -> provenanceLayer: 'SURVEY_ORIGINAL'
+ *   - d:* ML scores / v:* tags -> provenanceLayer: 'BROKER_DERIVED_ML'
+ *   - d:mangrove_* -> provenanceLayer: 'EXTERNAL_CATALOG_JOIN'
+ *   - d:tns (retroactively joined at query time!) -> provenanceLayer: 'EXTERNAL_CATALOG_JOIN', publishedAt: null (UNKNOWN!)
+ *   - Any new/evolving/removed Fink columns are preserved untouched in `rawJson`.
  */
-export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {}) {
-  const oid = String(ztfOid || '').trim();
-  const res = await fetch('https://api.ztf.fink-portal.org/api/v1/objects', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
-    body: JSON.stringify({ objectId: oid, 'output-format': 'json' }),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) throw new Error(`Fink /api/v1/objects failed for ${oid}: HTTP ${res.status}`);
-  const rows = await res.json();
+export function parseFinkAlertPackets(oid, rows) {
   if (!Array.isArray(rows) || rows.length === 0) return null;
-
-  // Sort chronological by JD
-  rows.sort((a, b) => (Number(a['i:jd']) || 0) - (Number(b['i:jd']) || 0));
-
-  const first = rows[0];
+  const sorted = [...rows].sort((a, b) => (Number(a['i:jd']) || 0) - (Number(b['i:jd']) || 0));
+  const first = sorted[0];
   const raDeg = num(first['i:ra']);
   const decDeg = num(first['i:dec']);
   if (raDeg === null || decDeg === null) return null;
@@ -67,21 +56,26 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
   const hostAssociations = [];
   const seenHosts = new Set();
 
-  for (const r of rows) {
+  for (const r of sorted) {
     const candid = r['i:candid'] ? String(r['i:candid']) : null;
+    const pid = r['i:pid'] ? String(r['i:pid']) : null;
     const mjd = jdToMjd(r['i:jd']);
     if (mjd === null) continue;
     const obsIso = mjdToIso(mjd);
-    // ZTF/Fink real-time alert stream processes & publishes each alert packet within minutes of observation
+    // Honest timestamp provenance: Fink REST /api/v1/objects exposes i:jd (observation time),
+    // NOT an explicit Kafka emission timestamp -> tag as ALERT_PACKET_APPROXIMATION, never EXPLICIT!
     const alertPubIso = obsIso;
     const band = ZTF_FID[Number(r['i:fid'])] || 'unknown';
     const mag = num(r['i:magpsf']);
     const magErr = num(r['i:sigmapsf']);
     const limMag = num(r['i:diffmaglim']);
+    const exposureKey = pid ? `ZTF:pid:${pid}` : `ZTF:${mjd.toFixed(5)}:${band}`;
 
     if (mag !== null) {
       photometry.push({
         sourceRecordId: candid,
+        exposureKey,
+        reductionId: `fink_ztf_psf_${r['i:fink_broker_version'] || 'v1'}`,
         survey: 'ZTF',
         telescope: 'Palomar-48',
         instrument: 'ZTF',
@@ -99,11 +93,15 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
         observedMjd: mjd,
         observedAt: obsIso,
         publishedAt: alertPubIso,
+        publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+        provenanceLayer: 'SURVEY_ORIGINAL',
         rawJson: r,
       });
     } else if (limMag !== null) {
       nonDetections.push({
         sourceRecordId: candid,
+        exposureKey,
+        reductionId: `fink_ztf_lim_${r['i:fink_broker_version'] || 'v1'}`,
         survey: 'ZTF',
         telescope: 'Palomar-48',
         instrument: 'ZTF',
@@ -116,11 +114,12 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
         observedMjd: mjd,
         observedAt: obsIso,
         publishedAt: alertPubIso,
+        publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+        provenanceLayer: 'SURVEY_ORIGINAL',
         rawJson: r,
       });
     }
 
-    // Per-alert historical broker probability assertions (computed at this alert packet!)
     const brokerVer = r['i:fink_science_version'] ? String(r['i:fink_science_version']) : null;
     const brokerProbs = [
       { key: 'd:rf_snia_vs_nonia', cls: 'SN Ia', name: 'fink_rf_snia_vs_nonia' },
@@ -144,6 +143,8 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
           observedMjd: mjd,
           observedAt: obsIso,
           publishedAt: alertPubIso,
+          publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+          provenanceLayer: 'BROKER_DERIVED_ML',
           rawJson: { candid, jd: r['i:jd'], [bp.key]: pVal, v_classification: r['v:classification'] || null },
         });
       }
@@ -162,11 +163,12 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
         observedMjd: mjd,
         observedAt: obsIso,
         publishedAt: alertPubIso,
+        publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+        provenanceLayer: 'BROKER_DERIVED_ML',
         rawJson: { candid, jd: r['i:jd'], classification: r['v:classification'] },
       });
     }
 
-    // Mangrove host association if present on alert
     const hostName = String(r['d:mangrove_HyperLEDA_name'] || r['d:mangrove_2MASS_name'] || '').trim();
     if (hostName && hostName !== 'None' && hostName !== 'nan' && !seenHosts.has(hostName)) {
       seenHosts.add(hostName);
@@ -184,6 +186,8 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
         sourceCitation: 'Fink-Mangrove',
         observedAt: obsIso,
         publishedAt: alertPubIso,
+        publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+        provenanceLayer: 'EXTERNAL_CATALOG_JOIN',
         rawJson: {
           hyperleda: r['d:mangrove_HyperLEDA_name'],
           twomass: r['d:mangrove_2MASS_name'],
@@ -194,8 +198,8 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
     }
   }
 
-  // Retroactively joined d:tns in Fink has NO verified TNS classification publication timestamp -> mark UNKNOWN!
-  const latestTns = String(rows[rows.length - 1]['d:tns'] || '').trim();
+  // Retroactively joined d:tns in Fink has NO verified TNS classification publication timestamp -> UNKNOWN!
+  const latestTns = String(sorted[sorted.length - 1]['d:tns'] || '').trim();
   if (latestTns && !['None', 'nan', ''].includes(latestTns)) {
     classifications.push({
       sourceRecordId: `${oid}:fink_tns_join`,
@@ -208,7 +212,9 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
       sourceCitation: 'Fink d:tns crossmatch (publication timestamp unknown)',
       observedMjd: null,
       observedAt: null,
-      publishedAt: null, // Explicitly UNKNOWN so we NEVER leak future TNS classification into early replay!
+      publishedAt: null,
+      publishedAtSource: 'UNKNOWN',
+      provenanceLayer: 'EXTERNAL_CATALOG_JOIN',
       rawJson: { objectId: oid, d_tns: latestTns },
     });
   }
@@ -223,7 +229,9 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
       discoveryMjd: firstMjd,
       observedAt: firstMjd !== null ? mjdToIso(firstMjd) : null,
       publishedAt: firstMjd !== null ? mjdToIso(firstMjd) : null,
-      rawJson: { objectId: oid, n_alerts: rows.length },
+      publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+      provenanceLayer: 'SURVEY_ORIGINAL',
+      rawJson: { objectId: oid, n_alerts: sorted.length },
     },
     photometry,
     nonDetections,
@@ -233,10 +241,19 @@ export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {})
   };
 }
 
-/**
- * Discover recent Fink ZTF candidates (both SN candidates and non-SN/unclassified classes to avoid selection bias)
- * and fetch their full alert histories.
- */
+export async function fetchFinkObjectHistory(ztfOid, { timeoutMs = 15000 } = {}) {
+  const oid = String(ztfOid || '').trim();
+  const res = await fetch('https://api.ztf.fink-portal.org/api/v1/objects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
+    body: JSON.stringify({ objectId: oid, 'output-format': 'json' }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`Fink /api/v1/objects failed for ${oid}: HTTP ${res.status}`);
+  const rows = await res.json();
+  return parseFinkAlertPackets(oid, rows);
+}
+
 export async function fetchFinkZtfWithHistory({
   classes = ['Early SN Ia candidate', 'SN candidate', 'Unknown'],
   nPerClass = 5,
@@ -259,7 +276,7 @@ export async function fetchFinkZtfWithHistory({
         if (oid) oids.add(oid);
       }
     } catch {
-      // keep going across classes
+      // continue across classes
     }
   }
 
@@ -275,9 +292,6 @@ export async function fetchFinkZtfWithHistory({
   return bundles;
 }
 
-/**
- * Fetch recent Vera C. Rubin LSST candidates from Fink LSST.
- */
 export async function fetchFinkLsstRecent({ tag = 'extragalactic_new_candidate', n = 15, timeoutMs = 15000 } = {}) {
   const res = await fetch('https://api.lsst.fink-portal.org/api/v1/tags', {
     method: 'POST',
@@ -311,6 +325,8 @@ export async function fetchFinkLsstRecent({ tag = 'extragalactic_new_candidate',
           discoveryMjd: mjd,
           observedAt: mjd !== null ? mjdToIso(mjd) : null,
           publishedAt: mjd !== null ? mjdToIso(mjd) : null,
+          publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+          provenanceLayer: 'SURVEY_ORIGINAL',
           rawJson: { diaObjectId: diaId, tag },
         },
         photometry: [],
@@ -330,6 +346,8 @@ export async function fetchFinkLsstRecent({ tag = 'extragalactic_new_candidate',
       const obsIso = mjdToIso(mjd);
       byId.get(key).photometry.push({
         sourceRecordId: r['r:diaSourceId'] ? String(r['r:diaSourceId']) : null,
+        exposureKey: r['r:visit'] ? `LSST:visit:${r['r:visit']}` : `LSST:${mjd.toFixed(5)}:${r['r:band'] || ''}`,
+        reductionId: 'rubin_dia_psf',
         survey: 'Rubin-LSST',
         telescope: 'Simonyi-8.4m',
         instrument: 'LSSTCam',
@@ -347,6 +365,8 @@ export async function fetchFinkLsstRecent({ tag = 'extragalactic_new_candidate',
         observedMjd: mjd,
         observedAt: obsIso,
         publishedAt: obsIso,
+        publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+        provenanceLayer: 'SURVEY_ORIGINAL',
         rawJson: r,
       });
     }
@@ -354,9 +374,6 @@ export async function fetchFinkLsstRecent({ tag = 'extragalactic_new_candidate',
   return [...byId.values()];
 }
 
-/**
- * Fetch full historical detections, non-detections, and classifier probabilities for one ZTF object from ALeRCE.
- */
 export async function fetchAlerceObjectHistory(ztfOid, { objMeta = null, timeoutMs = 15000 } = {}) {
   const oid = String(ztfOid || '').trim();
   const [meta, lc, probs] = await Promise.all([
@@ -386,12 +403,15 @@ export async function fetchAlerceObjectHistory(ztfOid, { objMeta = null, timeout
     const mag = num(d.magpsf);
     if (mjd === null || mag === null) continue;
     const obsIso = mjdToIso(mjd);
+    const band = ZTF_FID[Number(d.fid)] || 'unknown';
     photometry.push({
       sourceRecordId: d.candid ? String(d.candid) : null,
+      exposureKey: d.pid ? `ZTF:pid:${d.pid}` : `ZTF:${mjd.toFixed(5)}:${band}`,
+      reductionId: 'alerce_ztf_psf',
       survey: 'ZTF',
       telescope: 'Palomar-48',
       instrument: 'ZTF',
-      band: ZTF_FID[Number(d.fid)] || 'unknown',
+      band,
       magSystem: 'AB',
       mag,
       magErr: num(d.sigmapsf),
@@ -404,7 +424,9 @@ export async function fetchAlerceObjectHistory(ztfOid, { objMeta = null, timeout
       sourceCitation: 'ALeRCE-ZTF',
       observedMjd: mjd,
       observedAt: obsIso,
-      publishedAt: obsIso, // ZTF alert packet timestamp
+      publishedAt: obsIso,
+      publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+      provenanceLayer: 'SURVEY_ORIGINAL',
       rawJson: d,
     });
   }
@@ -415,12 +437,15 @@ export async function fetchAlerceObjectHistory(ztfOid, { objMeta = null, timeout
     const lim = num(nd.diffmaglim);
     if (mjd === null || lim === null) continue;
     const obsIso = mjdToIso(mjd);
+    const band = ZTF_FID[Number(nd.fid)] || 'unknown';
     nonDetections.push({
       sourceRecordId: null,
+      exposureKey: `ZTF:${mjd.toFixed(5)}:${band}`,
+      reductionId: 'alerce_ztf_nondet',
       survey: 'ZTF',
       telescope: 'Palomar-48',
       instrument: 'ZTF',
-      band: ZTF_FID[Number(nd.fid)] || 'unknown',
+      band,
       magSystem: 'AB',
       limitMag: lim,
       limitSigma: 5,
@@ -428,16 +453,17 @@ export async function fetchAlerceObjectHistory(ztfOid, { objMeta = null, timeout
       sourceCitation: 'ALeRCE-ZTF',
       observedMjd: mjd,
       observedAt: obsIso,
-      publishedAt: null, // Non-detection history comes attached to later alert packets; exact publication time unknown
+      publishedAt: null,
+      publishedAtSource: 'UNKNOWN',
+      provenanceLayer: 'SURVEY_ORIGINAL',
       rawJson: nd,
     });
   }
 
-  // ALeRCE /probabilities returns latest summary probabilities without per-epoch publication timestamps -> UNKNOWN!
   const classifications = [];
   for (const p of Array.isArray(probs) ? probs : []) {
     if (!p || !p.class_name || !p.classifier_name) continue;
-    if (Number(p.ranking) > 2) continue; // store top-2 ranked classes per classifier version
+    if (Number(p.ranking) > 2) continue;
     classifications.push({
       sourceRecordId: `${oid}:${p.classifier_name}:${p.classifier_version || ''}:${p.class_name}`,
       claimedClass: String(p.class_name),
@@ -449,7 +475,9 @@ export async function fetchAlerceObjectHistory(ztfOid, { objMeta = null, timeout
       sourceCitation: `ALeRCE ${p.classifier_name}`,
       observedMjd: null,
       observedAt: null,
-      publishedAt: null, // Explicitly UNKNOWN — summary endpoint does not provide exact publication time
+      publishedAt: null,
+      publishedAtSource: 'UNKNOWN',
+      provenanceLayer: 'BROKER_DERIVED_ML',
       rawJson: p,
     });
   }
@@ -466,6 +494,8 @@ export async function fetchAlerceObjectHistory(ztfOid, { objMeta = null, timeout
       discoveryMjd: firstMjd,
       observedAt: firstMjd !== null ? mjdToIso(firstMjd) : null,
       publishedAt: firstMjd !== null ? mjdToIso(firstMjd) : null,
+      publishedAtSource: 'ALERT_PACKET_APPROXIMATION',
+      provenanceLayer: 'SURVEY_ORIGINAL',
       rawJson: meta || { oid },
     },
     photometry,
@@ -476,9 +506,6 @@ export async function fetchAlerceObjectHistory(ztfOid, { objMeta = null, timeout
   };
 }
 
-/**
- * Fetch recent ALeRCE objects (both SN candidates AND non-SN classes like AGN/VS/asteroid to prevent selection bias).
- */
 export async function fetchAlerceRecent({
   classes = ['SN', 'AGN', 'VS'],
   pageSizePerClass = 5,
@@ -518,12 +545,6 @@ export async function fetchAlerceRecent({
   return out;
 }
 
-/**
- * Paginate Lasair SQL `crossmatch_tns` across ANY historical date range (e.g. 2022–2026 backfill).
- * Preserves REAL TNS discovery timestamp (`disc_date`) as `publishedAt` for the discovery report,
- * and marks `type` honestly as `publishedAt: null` (UNKNOWN) because `crossmatch_tns` does not
- * expose the separate TNS classification report timestamp!
- */
 export async function fetchLasairHistoricalWindow({
   startDate,
   endDate = null,
@@ -570,10 +591,7 @@ export async function fetchLasairHistoricalWindow({
     const discMjd = discIso ? isoToMjd(discIso) : null;
     const discMag = num(r.disc_mag);
 
-    const aliases = [
-      { value: tnsKey, namespace: 'TNS', evidence_type: 'DIRECT_IDENTIFIER' },
-    ];
-    // Include AT alias when object is SN so AT->SN transitions resolve cleanly
+    const aliases = [{ value: tnsKey, namespace: 'TNS', evidence_type: 'DIRECT_IDENTIFIER' }];
     if (prefix === 'SN') {
       aliases.push({ value: `AT${String(r.tns_name).trim()}`, namespace: 'TNS', evidence_type: 'SOURCE_CROSSMATCH' });
     }
@@ -611,6 +629,8 @@ export async function fetchLasairHistoricalWindow({
         observedMjd: discMjd,
         observedAt: discIso,
         publishedAt: discIso,
+        publishedAtSource: 'EXPLICIT_UPSTREAM_TIMESTAMP',
+        provenanceLayer: 'EXTERNAL_CATALOG_JOIN',
         rawJson: r,
       });
     }
@@ -628,7 +648,9 @@ export async function fetchLasairHistoricalWindow({
         sourceCitation: 'Lasair crossmatch_tns (classification report date not in table -> UNKNOWN)',
         observedMjd: null,
         observedAt: null,
-        publishedAt: null, // crossmatch_tns lacks classification_date -> strictly UNKNOWN!
+        publishedAt: null,
+        publishedAtSource: 'UNKNOWN',
+        provenanceLayer: 'EXTERNAL_CATALOG_JOIN',
         rawJson: r,
       });
     }
@@ -649,6 +671,8 @@ export async function fetchLasairHistoricalWindow({
         sourceCitation: 'Lasair crossmatch_tns',
         observedAt: discIso,
         publishedAt: null,
+        publishedAtSource: 'UNKNOWN',
+        provenanceLayer: 'EXTERNAL_CATALOG_JOIN',
         rawJson: r,
       });
     }
@@ -663,6 +687,8 @@ export async function fetchLasairHistoricalWindow({
         discoveryMjd: discMjd,
         observedAt: discIso,
         publishedAt: discIso,
+        publishedAtSource: 'EXPLICIT_UPSTREAM_TIMESTAMP',
+        provenanceLayer: 'EXTERNAL_CATALOG_JOIN',
         rawJson: r,
       },
       photometry,
@@ -675,9 +701,6 @@ export async function fetchLasairHistoricalWindow({
   return out;
 }
 
-/**
- * Parse a TNS public objects CSV (offline daily ZIP dump) into tri-temporal Observatory bundles.
- */
 export function parseTnsPublicCsv(csvText, { limit = Infinity } = {}) {
   const lines = String(csvText || '').split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length < 2) return [];
@@ -701,7 +724,6 @@ export function parseTnsPublicCsv(csvText, { limit = Infinity } = {}) {
     return out;
   };
 
-  // Skip optional TNS date banner line if line 0 has only 1 column
   let headerIdx = 0;
   if (splitCsvLine(lines[0]).length < 5 && lines.length > 2) headerIdx = 1;
   const headers = splitCsvLine(lines[headerIdx]).map((h) => h.trim().replace(/^"|"$/g, ''));
@@ -755,6 +777,8 @@ export function parseTnsPublicCsv(csvText, { limit = Infinity } = {}) {
         observedMjd: discMjd,
         observedAt: discIso,
         publishedAt: discIso,
+        publishedAtSource: 'EXPLICIT_UPSTREAM_TIMESTAMP',
+        provenanceLayer: 'SURVEY_ORIGINAL',
         rawJson: row,
       });
     }
@@ -762,6 +786,7 @@ export function parseTnsPublicCsv(csvText, { limit = Infinity } = {}) {
     const classifications = [];
     const objType = (row.type || row['Obj. Type'] || '').trim();
     if (objType) {
+      const clsDate = parseAstroDateToIso(row.classification_date) || null;
       classifications.push({
         sourceRecordId: `tns_class:${fullName}`,
         claimedClass: objType,
@@ -773,7 +798,9 @@ export function parseTnsPublicCsv(csvText, { limit = Infinity } = {}) {
         sourceCitation: row.Classification_ADS_bibcode || 'TNS',
         observedMjd: null,
         observedAt: null,
-        publishedAt: parseAstroDateToIso(row.classification_date) || null,
+        publishedAt: clsDate,
+        publishedAtSource: clsDate ? 'EXPLICIT_UPSTREAM_TIMESTAMP' : 'UNKNOWN',
+        provenanceLayer: 'EXTERNAL_CATALOG_JOIN',
         rawJson: row,
       });
     }
@@ -795,6 +822,8 @@ export function parseTnsPublicCsv(csvText, { limit = Infinity } = {}) {
         sourceCitation: 'TNS',
         observedAt: discIso,
         publishedAt: modIso || discIso,
+        publishedAtSource: (modIso || discIso) ? 'EXPLICIT_UPSTREAM_TIMESTAMP' : 'UNKNOWN',
+        provenanceLayer: 'EXTERNAL_CATALOG_JOIN',
         rawJson: row,
       });
     }
@@ -809,6 +838,8 @@ export function parseTnsPublicCsv(csvText, { limit = Infinity } = {}) {
         discoveryMjd: discMjd,
         observedAt: discIso,
         publishedAt: discIso,
+        publishedAtSource: discIso ? 'EXPLICIT_UPSTREAM_TIMESTAMP' : 'UNKNOWN',
+        provenanceLayer: 'EXTERNAL_CATALOG_JOIN',
         rawJson: row,
       },
       photometry,

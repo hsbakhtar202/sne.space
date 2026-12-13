@@ -295,12 +295,13 @@ test('2. Phase 2 Zero-Leakage Tri-Temporal Historical Replay (March 1-15 timelin
   assert.equal(hRes.status, 200);
   const hJson = await hRes.json();
   assert.equal(hJson.horizons.length, 6);
-  assert.equal(hJson.eventual_outcome.status, 'CLASSIFIED');
+  assert.equal(hJson.eventual_outcome.status, 'CONFIRMED_SN');
+  assert.equal(hJson.eventual_outcome.is_confirmed_negative, false);
   assert.equal(hJson.horizons[0].summary.n_detections, 1); // +1h: only first alert
   assert.equal(hJson.horizons[4].summary.n_classifications, 1); // +7d: broker 75% Ia, not yet Mar 10 spec!
   assert.equal(hJson.horizons[5].summary.n_classifications, 2); // +14d: both broker & spec
 
-  // Also verify an UNCLASSIFIED object is retained without selection bias
+  // Also verify an UNCLASSIFIED object is retained as right-censored (NEVER a confirmed negative!)
   await svc.bulkImporter.importBundles({
     sourceCode: 'alerce_ztf',
     idempotencyKey: 'unclassified_obj_1',
@@ -312,7 +313,8 @@ test('2. Phase 2 Zero-Leakage Tri-Temporal Historical Replay (March 1-15 timelin
     }],
   });
   const ucHorizons = await svc.replayEngine.replayObjectHorizons('ZTF25neverclass');
-  assert.equal(ucHorizons.eventual_outcome.status, 'UNCLASSIFIED');
+  assert.equal(ucHorizons.eventual_outcome.status, 'UNCLASSIFIED_CENSORED');
+  assert.equal(ucHorizons.eventual_outcome.is_confirmed_negative, false);
 });
 
 test('3. Amendment C Non-Bypassable PostgreSQL Immutability Triggers block UPDATE/DELETE on all observational tables', async () => {
