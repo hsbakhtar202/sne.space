@@ -1657,44 +1657,139 @@ def render_pro_cockpit(
             except Exception:
                 continue
 
-    # Prepare up to 8 evenly spaced epochs across the full spectral sequence for client-side plotting
+    # Prepare up to 24 evenly spaced epochs across the full spectral sequence for client-side plotting,
+    # and a complete provenance table covering EVERY spectrum in the record.
     spec_samples = []
-    if len(spectra) <= 8:
-        plot_specs = list(spectra)
+    if len(spectra) <= 24:
+        plot_specs = [(i, s) for i, s in enumerate(spectra)]
     else:
-        idxs = [round(i * (len(spectra) - 1) / 7) for i in range(8)]
+        idxs = [round(i * (len(spectra) - 1) / 23) for i in range(24)]
         seen_i = set()
         plot_specs = []
         for idx in idxs:
             if idx not in seen_i:
                 seen_i.add(idx)
-                plot_specs.append(spectra[idx])
-    for s in plot_specs:
+                plot_specs.append((idx, spectra[idx]))
+
+    plot_idx_map: dict[int, int] = {}
+    for orig_idx, s in plot_specs:
         s_data = s.get("data", [])
         if s_data:
             pts = []
-            # Subsample if extraordinarily dense (> 2000 points) to guarantee fast rendering
-            step = max(1, len(s_data) // 1500)
+            # Subsample dense spectra to keep page HTML snappy
+            max_pts = 1200 if len(plot_specs) <= 8 else 700
+            step = max(1, len(s_data) // max_pts)
+            has_err = False
             for row in s_data[::step]:
                 try:
                     w = float(row[0])
                     f = float(row[1])
                     if not (math.isnan(w) or math.isnan(f) or math.isinf(f)):
+                        if len(row) >= 3 and row[2] not in (None, ""):
+                            try:
+                                ef = float(row[2])
+                                if math.isfinite(ef) and ef > 0:
+                                    has_err = True
+                                    pts.append([round(w, 2), float(f"{f:.4e}"), float(f"{ef:.4e}")])
+                                    continue
+                            except (ValueError, TypeError):
+                                pass
                         pts.append([round(w, 2), float(f"{f:.4e}")])
                 except Exception:
                     continue
             if pts:
                 tel_label = str(s.get("telescope", s.get("instrument", "Observatory")))
-                u_fl = str(s.get("u_fluxes", "") or "")
-                if u_fl.lower() == "uncalibrated":
-                    tel_label += " · uncal"
-                elif u_fl and u_fl != "erg/s/cm^2/Angstrom":
-                    tel_label += f" · {u_fl}"
+                inst_label = str(s.get("instrument", "") or "")
+                if inst_label and inst_label.lower() not in tel_label.lower():
+                    tel_label = f"{tel_label} / {inst_label}"
+                u_fl = str(s.get("u_fluxes", "") or "Uncalibrated")
+                plot_idx_map[orig_idx] = len(spec_samples)
                 spec_samples.append({
+                    "idx": orig_idx,
                     "time": str(s.get("time", "")),
                     "tel": tel_label,
+                    "u_fluxes": u_fl,
+                    "has_err": has_err,
                     "data": pts,
                 })
+
+    # Complete spectral metadata table (every epoch, including observer/airmass/units/ADS links)
+    spec_meta_rows = []
+    for orig_idx, s in enumerate(spectra):
+        if not isinstance(s, dict):
+            continue
+        t_str = str(s.get("time", "—"))
+        try:
+            t_disp = f"{float(t_str):.2f}"
+        except (ValueError, TypeError):
+            t_disp = html_lib.escape(t_str)
+        tel_s = html_lib.escape(str(s.get("telescope") or "—"))
+        inst_s = html_lib.escape(str(s.get("instrument") or "—"))
+        u_fl = str(s.get("u_fluxes") or "Uncalibrated")
+        is_cal = u_fl.lower() != "uncalibrated"
+        cal_badge = (
+            f'<span style="color:#4ade80;font-family:monospace;font-size:0.72rem;">{html_lib.escape(u_fl)}</span>'
+            if is_cal else
+            '<span style="color:#fbbf24;font-size:0.72rem;">Uncalibrated</span>'
+        )
+        s_data = s.get("data") or []
+        w_rng = "—"
+        if s_data:
+            try:
+                w0 = float(s_data[0][0])
+                w1 = float(s_data[-1][0])
+                w_rng = f"{min(w0, w1):.0f}–{max(w0, w1):.0f} Å"
+            except Exception:
+                pass
+        obs_bits = []
+        if s.get("observer"):
+            obs_bits.append(html_lib.escape(str(s["observer"])))
+        if s.get("airmass"):
+            obs_bits.append(f"X={html_lib.escape(str(s['airmass']))}")
+        if s.get("exptime"):
+            obs_bits.append(f"{html_lib.escape(str(s['exptime']))}s")
+        obs_disp = " · ".join(obs_bits) if obs_bits else "—"
+        pub = str(s.get("publish") or "").strip()
+        pub_disp = (
+            f'<a href="https://ui.adsabs.harvard.edu/abs/{urllib.parse.quote(pub)}" target="_blank" rel="noopener">{html_lib.escape(pub)}</a>'
+            if pub else "—"
+        )
+        plot_pos = plot_idx_map.get(orig_idx)
+        focus_btn = (
+            f'<button class="cutout-tag" style="padding:1px 6px;font-size:0.68rem;" onclick="selectSpectrumEpoch(\'{plot_pos}\')">Plot</button>'
+            if plot_pos is not None else "—"
+        )
+        spec_meta_rows.append(
+            f'<tr><td style="font-family:monospace;">{t_disp}</td><td>{tel_s} / {inst_s}</td>'
+            f'<td>{w_rng}</td><td>{cal_badge}</td><td style="font-size:0.75rem;color:var(--text-muted);">{obs_disp}</td>'
+            f'<td style="font-size:0.74rem;">{pub_disp}</td><td>{focus_btn}</td></tr>'
+        )
+
+    if spec_meta_rows:
+        spectra_table_html = (
+            f'<details style="margin-top:0.75rem;border-top:1px solid var(--border);padding-top:0.5rem;">'
+            f'<summary style="cursor:pointer;font-size:0.8rem;color:var(--accent);font-weight:600;">'
+            f'Spectral Epochs &amp; Calibration Metadata ({len(spec_meta_rows)} epochs)</summary>'
+            f'<div style="overflow-x:auto;margin-top:0.5rem;max-height:260px;overflow-y:auto;">'
+            f'<table class="meta-table" style="font-size:0.78rem;">'
+            f'<thead><tr style="border-bottom:1px solid var(--border);color:var(--text-muted);">'
+            f'<th>MJD</th><th>Telescope / Instrument</th><th>Coverage</th><th>Flux Calibration</th>'
+            f'<th>Observer / Conditions</th><th>ADS Paper</th><th></th></tr></thead>'
+            f'<tbody>{"".join(spec_meta_rows)}</tbody></table></div></details>'
+        )
+    else:
+        spectra_table_html = ""
+
+    spec_epoch_options = ['<option value="all">Sequence (Stacked)</option>']
+    for i, sp in enumerate(spec_samples):
+        try:
+            t_lbl = f"MJD {float(sp['time']):.1f}"
+        except Exception:
+            t_lbl = sp["time"] or f"Epoch {i}"
+        spec_epoch_options.append(
+            f'<option value="{i}">{html_lib.escape(t_lbl)} — {html_lib.escape(sp["tel"])}</option>'
+        )
+    spec_epoch_options_html = "".join(spec_epoch_options)
 
     bibtex_str = generate_bibtex(name, meta)
 
@@ -2846,6 +2941,10 @@ def render_pro_cockpit(
         <div class="panel-title">
           <span>Calibrated Spectra Viewer</span>
           <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap;">
+            <select id="sel-spec-epoch" onchange="selectSpectrumEpoch(this.value)" style="background:#070a12;color:var(--accent);border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:0.7rem;cursor:pointer;max-width:190px;">
+              {spec_epoch_options_html}
+            </select>
+            <button class="cutout-tag" id="btn-flux-mode" onclick="toggleFluxMode()" title="Toggle physical erg/s/cm²/Å flux scale vs normalized stacked view">Physical Flux</button>
             <button class="cutout-tag" id="btn-deredshift" onclick="toggleDeredshift()">De-redshift (z)</button>
             <button class="cutout-tag" id="btn-lines" onclick="toggleLines()">Atomic Features</button>
             <select id="sel-line-set" onchange="changeLineSet(this.value)" style="background:#070a12;color:var(--accent);border:1px solid var(--border);border-radius:4px;padding:2px 5px;font-size:0.7rem;cursor:pointer;display:none;">
@@ -2869,6 +2968,7 @@ def render_pro_cockpit(
           <label><span>Spectrum Smoothing (Filter noise)</span><span id="smooth-val">1x</span></label>
           <input type="range" min="1" max="15" value="1" step="2" style="width:100%" oninput="updateSmoothing(this.value)">
         </div>
+        {spectra_table_html}
       </div>
 
       <!-- Cosmic Neighbors & Contemporaries -->
@@ -3508,9 +3608,12 @@ def render_pro_cockpit(
 
     // Plotly Multi-band Light Curve
     const BAND_COLORS = {{
-      'u': '#702670', 'g': '#3b719f', 'r': '#379936', 'i': '#c23b23', 'z': '#8c1b1b',
-      'c': '#00bcd4', 'cyan': '#00bcd4', 'o': '#ff9800', 'orange': '#ff9800',
-      'B': '#2196f3', 'V': '#4caf50', 'R': '#e91e63', 'I': '#9c27b0'
+      'UVW2': '#a855f7', 'UVM2': '#c084fc', 'UVW1': '#818cf8',
+      'U': '#6366f1', 'u': '#702670', 'B': '#2196f3', 'g': '#3b719f',
+      'c': '#00bcd4', 'cyan': '#00bcd4', 'V': '#4caf50', 'G': '#14b8a6',
+      'r': '#379936', 'R': '#e91e63', 'o': '#ff9800', 'orange': '#ff9800',
+      'i': '#c23b23', 'I': '#9c27b0', 'z': '#8c1b1b', 'y': '#b45309',
+      'J': '#f59e0b', 'H': '#ef4444', 'K': '#dc2626'
     }};
     let currentTimeBase = 'mjd';
     let currentMagBase = 'app';
@@ -3699,22 +3802,58 @@ def render_pro_cockpit(
       return lines;
     }}
 
+    let selectedSpecEpoch = 'all';
+    let physicalFluxMode = false;
+
+    function selectSpectrumEpoch(val) {{
+      selectedSpecEpoch = String(val);
+      const sel = document.getElementById('sel-spec-epoch');
+      if (sel && sel.value !== selectedSpecEpoch) sel.value = selectedSpecEpoch;
+      renderSpectra();
+    }}
+
+    function toggleFluxMode() {{
+      physicalFluxMode = !physicalFluxMode;
+      document.getElementById('btn-flux-mode')?.classList.toggle('active', physicalFluxMode);
+      renderSpectra();
+    }}
+
     function renderSpectra() {{
       if (!SPEC_DATA || SPEC_DATA.length === 0) {{
         document.getElementById('plot-spec').innerHTML = '<p style="color:#94a3b8;padding:2rem;text-align:center">No calibrated spectra available.</p>';
         return;
       }}
+      let activeSpecs = SPEC_DATA;
+      if (selectedSpecEpoch !== 'all') {{
+        const idx = parseInt(selectedSpecEpoch, 10);
+        if (!isNaN(idx) && SPEC_DATA[idx]) activeSpecs = [SPEC_DATA[idx]];
+      }} else if (SPEC_DATA.length > 8) {{
+        // Evenly show 8 representative epochs in stacked overview; all epochs remain selectable via dropdown/table
+        const stepIdxs = [];
+        for (let k = 0; k < 8; k++) {{
+          const gi = Math.round(k * (SPEC_DATA.length - 1) / 7);
+          if (!stepIdxs.includes(gi)) stepIdxs.push(gi);
+        }}
+        activeSpecs = stepIdxs.map(i => SPEC_DATA[i]);
+      }}
+
       const traces = [];
-      SPEC_DATA.forEach((s, idx) => {{
+      activeSpecs.forEach((s, idx) => {{
         let x = s.data.map(p => deredshift && REDSHIFT > 0 ? p[0] / (1 + REDSHIFT) : p[0]);
         let rawY = s.data.map(p => p[1]);
-        // Relative flux normalization (median/90th percentile = 1.0) with vertical offset for multi-epoch stacking
-        let pos = rawY.filter(v => v > 0 && isFinite(v)).sort((a,b) => a - b);
-        let scale = pos.length > 0 ? (pos[Math.floor(pos.length * 0.90)] || pos[Math.floor(pos.length * 0.5)]) : 1;
-        if (scale <= 0) scale = 1;
+        let rawE = s.has_err ? s.data.map(p => (p.length >= 3 ? p[2] : null)) : null;
 
-        // Normalize flux and clamp negative sky-subtraction/telluric artifacts to zero
-        let y = rawY.map(v => Math.max(0.0, v / scale));
+        let y, errScaled = null;
+        if (physicalFluxMode) {{
+          y = rawY.slice();
+          errScaled = rawE;
+        }} else {{
+          let pos = rawY.filter(v => v > 0 && isFinite(v)).sort((a,b) => a - b);
+          let scale = pos.length > 0 ? (pos[Math.floor(pos.length * 0.90)] || pos[Math.floor(pos.length * 0.5)]) : 1;
+          if (scale <= 0) scale = 1;
+          y = rawY.map(v => Math.max(0.0, v / scale));
+          if (rawE) errScaled = rawE.map(e => (e !== null && isFinite(e) ? e / scale : null));
+        }}
 
         // Boxcar smoothing
         if (smoothing > 1) {{
@@ -3729,11 +3868,30 @@ def render_pro_cockpit(
           y = smoothed;
         }}
 
-        let offset = idx * 1.2;
+        let offset = (physicalFluxMode || activeSpecs.length === 1) ? 0 : idx * 1.2;
         let stackedY = y.map(v => v + offset);
+        const unitTag = (s.u_fluxes && s.u_fluxes.toLowerCase() === 'uncalibrated') ? ' · uncal' : '';
+        const traceName = s.time ? `MJD ${{parseFloat(s.time).toFixed(1)}} (${{s.tel}}${{unitTag}})` : `${{s.tel}}${{unitTag}}`;
+
+        // 1-sigma flux uncertainty envelope when viewing a single epoch with e_flux
+        if (errScaled && activeSpecs.length === 1) {{
+          const hi = stackedY.map((v, i) => v + (errScaled[i] || 0));
+          const lo = stackedY.map((v, i) => v - (errScaled[i] || 0));
+          traces.push({{
+            name: '1σ Flux Error',
+            x: x.concat([...x].reverse()),
+            y: hi.concat([...lo].reverse()),
+            fill: 'toself',
+            fillcolor: 'rgba(56,189,248,0.18)',
+            line: {{ color: 'transparent' }},
+            hoverinfo: 'skip',
+            type: 'scatter',
+            showlegend: true
+          }});
+        }}
 
         traces.push({{
-          name: s.time ? `MJD ${{parseFloat(s.time).toFixed(1)}} (${{s.tel}})` : s.tel,
+          name: traceName,
           x: x,
           y: stackedY,
           mode: 'lines',
@@ -3765,10 +3923,16 @@ def render_pro_cockpit(
         }});
       }}
 
+      let yTitle = activeSpecs.length > 1 ? 'Relative Flux (+ vertical offset)' : 'Relative Normalized Flux';
+      if (physicalFluxMode) {{
+        const u0 = activeSpecs[0]?.u_fluxes || 'Flux';
+        yTitle = `Flux (${{u0}})`;
+      }}
+
       const layout = {{
         paper_bgcolor: 'transparent',
         plot_bgcolor: 'transparent',
-        margin: {{ t: 30, r: 20, b: 50, l: 60 }},
+        margin: {{ t: 30, r: 20, b: 50, l: 65 }},
         font: {{ color: '#e2e8f0', family: 'sans-serif' }},
         shapes: shapes,
         annotations: annotations,
@@ -3777,9 +3941,10 @@ def render_pro_cockpit(
           gridcolor: '#1e293b'
         }},
         yaxis: {{
-          title: SPEC_DATA.length > 1 ? 'Relative Flux (+ vertical offset)' : 'Relative Normalized Flux',
+          title: yTitle,
           gridcolor: '#1e293b',
-          rangemode: 'tozero'
+          rangemode: physicalFluxMode ? 'normal' : 'tozero',
+          exponentformat: physicalFluxMode ? 'e' : 'none'
         }},
         legend: {{ orientation: 'h', y: -0.2 }}
       }};
@@ -3870,22 +4035,27 @@ def render_pro_cockpit(
         alert('No calibrated spectra available to download.');
         return;
       }}
-      const s = SPEC_DATA[0];
-      let txt = '# sne.space (sne.space)\\n';
+      const idx = selectedSpecEpoch !== 'all' ? parseInt(selectedSpecEpoch, 10) : 0;
+      const s = (!isNaN(idx) && SPEC_DATA[idx]) ? SPEC_DATA[idx] : SPEC_DATA[0];
+      const uFlux = s.u_fluxes || 'Uncalibrated';
+      let txt = '# sne.space (https://sne.space)\\n';
       txt += '# Event: ' + EVENT_NAME + '\\n';
       txt += '# Spectral Type: ' + CLAIMED_TYPE + '\\n';
       txt += '# Redshift: ' + REDSHIFT + '\\n';
       txt += '# Telescope / Instrument: ' + (s.tel || 'Unknown') + '\\n';
       txt += '# MJD: ' + (s.time || 'Unknown') + '\\n';
-      txt += '# Columns: Wavelength_Obs(Angstrom)\\tRelative_Flux\\n';
+      txt += '# Flux Units: ' + uFlux + '\\n';
+      txt += s.has_err
+        ? '# Columns: Wavelength_Obs(Angstrom)\\tFlux(' + uFlux + ')\\tFlux_Error(' + uFlux + ')\\n'
+        : '# Columns: Wavelength_Obs(Angstrom)\\tFlux(' + uFlux + ')\\n';
       s.data.forEach(p => {{
-        txt += `${{p[0]}}\\t${{p[1]}}\\n`;
+        txt += (p.length >= 3) ? `${{p[0]}}\\t${{p[1]}}\\t${{p[2]}}\\n` : `${{p[0]}}\\t${{p[1]}}\\n`;
       }});
       const blob = new Blob([txt], {{ type: 'text/plain;charset=utf-8;' }});
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = EVENT_NAME + '_spectrum.dat';
+      a.download = EVENT_NAME + '_mjd' + (s.time ? parseFloat(s.time).toFixed(1) : '0') + '_spectrum.dat';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);

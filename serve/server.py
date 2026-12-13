@@ -2734,6 +2734,67 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                         if spec.get(meta_k):
                             res[meta_k] = spec[meta_k]
 
+        elif tool_name in ("list_spectra", "spectra_list"):
+            from serve.astro_analysis import summarize_spectra_catalog
+            name = str(args.get("name", args.get("q", ""))).strip()
+            resolved, _ = _resolve_event(name)
+            canon_name = resolved or name
+            _, fp = _find_event_file(canon_name)
+            if not fp or not fp.is_file():
+                res = {"error": f"Supernova '{name}' not found."}
+            else:
+                raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                ev_data = next(iter(raw.values())) if len(raw) == 1 else raw.get(canon_name, {})
+                res = summarize_spectra_catalog(canon_name, ev_data)
+
+        elif tool_name in ("fit_lightcurve", "bazin_fit"):
+            from serve.astro_analysis import fit_bazin_lightcurve
+            name = str(args.get("name", args.get("q", ""))).strip()
+            band = args.get("band")
+            resolved, _ = _resolve_event(name)
+            canon_name = resolved or name
+            _, fp = _find_event_file(canon_name)
+            if not fp or not fp.is_file():
+                res = {"error": f"Supernova '{name}' not found."}
+            else:
+                raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                ev_data = next(iter(raw.values())) if len(raw) == 1 else raw.get(canon_name, {})
+                res = fit_bazin_lightcurve(canon_name, ev_data, band=(str(band).strip() if band else None))
+
+        elif tool_name in ("compute_bolometric_sed", "bolometric_sed", "blackbody_sed"):
+            from serve.astro_analysis import compute_bolometric_sed
+            name = str(args.get("name", args.get("q", ""))).strip()
+            try:
+                bin_days = float(args.get("bin_days", 1.5))
+            except (TypeError, ValueError):
+                bin_days = 1.5
+            resolved, _ = _resolve_event(name)
+            canon_name = resolved or name
+            _, fp = _find_event_file(canon_name)
+            if not fp or not fp.is_file():
+                res = {"error": f"Supernova '{name}' not found."}
+            else:
+                raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                ev_data = next(iter(raw.values())) if len(raw) == 1 else raw.get(canon_name, {})
+                res = compute_bolometric_sed(canon_name, ev_data, bin_days=max(0.25, min(7.0, bin_days)))
+
+        elif tool_name in ("measure_spectral_lines", "spectral_velocities", "measure_velocities"):
+            from serve.astro_analysis import measure_spectral_lines
+            name = str(args.get("name", args.get("q", ""))).strip()
+            try:
+                epoch_index = int(args.get("epoch_index", 0))
+            except (TypeError, ValueError):
+                epoch_index = 0
+            resolved, _ = _resolve_event(name)
+            canon_name = resolved or name
+            _, fp = _find_event_file(canon_name)
+            if not fp or not fp.is_file():
+                res = {"error": f"Supernova '{name}' not found."}
+            else:
+                raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                ev_data = next(iter(raw.values())) if len(raw) == 1 else raw.get(canon_name, {})
+                res = measure_spectral_lines(canon_name, ev_data, epoch_index=epoch_index)
+
         elif tool_name in ("calculate_cosmology", "cosmology"):
             z = float(args.get("z", 0))
             if z <= 0:
@@ -6100,10 +6161,18 @@ def _deployed_revision() -> str:
     if _DEPLOYED_REVISION is not None:
         return _DEPLOYED_REVISION
 
-    rev = (os.environ.get("SNE_GIT_REVISION") or "").strip()
-    if rev and rev != "unknown":
-        _DEPLOYED_REVISION = rev
-        return _DEPLOYED_REVISION
+    for env_key in (
+        "SNE_GIT_REVISION",
+        "RAILWAY_GIT_COMMIT_SHA",
+        "COOLIFY_GIT_COMMIT",
+        "SOURCE_COMMIT",
+        "GIT_COMMIT",
+        "GIT_SHA",
+    ):
+        rev = (os.environ.get(env_key) or "").strip()
+        if rev and rev.lower() != "unknown":
+            _DEPLOYED_REVISION = rev[:12]
+            return _DEPLOYED_REVISION
 
     # No build stamp (Easypanel/Coolify do not pass build args by default). Ask git
     # in the source tree, which is present in this image because the Dockerfile does

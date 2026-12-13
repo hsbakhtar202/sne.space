@@ -48,7 +48,23 @@ from ingest.gaia_alerts import (
     parse_gaia_lightcurve_csv,
 )
 from ingest.host_resolver import resolve_host_for_coords
+from ingest.panstarrs_yse import (
+    LASAIR_BIBCODE,
+    LASAIR_REFERENCE,
+    YSE_DR1_BIBCODE,
+    YSE_DR1_HOMEPAGE,
+    YSE_DR1_REFERENCE,
+    fetch_lasair_photometry,
+    get_lasair_api_token,
+    get_yse_dr1_photometry,
+)
 from ingest.spectra_utils import merge_spectrum_into_list
+from ingest.swift_uvot import (
+    SOUSA_BIBCODE,
+    SOUSA_HOMEPAGE,
+    SOUSA_REFERENCE,
+    get_swift_uvot_photometry,
+)
 from ingest.tns import build_event_dict, stream_tns_rows
 from ingest.tns_spectra import convert_tns_to_astrocats_spectra, is_duplicate_spectrum, search_tns_spectra
 from ingest.wiserep import convert_wiserep_to_astrocats_spectra, search_wiserep_spectra
@@ -998,6 +1014,175 @@ def enrich_event(
             except Exception as exc:
                 logger.warning("ATLAS forced photometry enrich failed for %s: %s", clean_name, exc)
                 event.setdefault("photometry_ingest", {})["atlas"] = {
+                    "status": "error",
+                    "error": str(exc),
+                }
+
+            # Fetch Swift UVOT / SOUSA UV-optical photometry (UVW2, UVM2, UVW1, U, B, V)
+            try:
+                swift_aliases = [
+                    str(a.get("value", "")).strip()
+                    for a in event.get("alias", [])
+                    if isinstance(a, dict) and a.get("value")
+                ]
+                swift_src = _get_or_add_source(
+                    event,
+                    name="Swift UVOT (SOUSA)",
+                    bibcode=SOUSA_BIBCODE,
+                    reference=SOUSA_REFERENCE,
+                    url=SOUSA_HOMEPAGE,
+                    secondary=True,
+                )
+                swift_fname, swift_photo = get_swift_uvot_photometry(
+                    clean_name,
+                    aliases=swift_aliases,
+                    source_alias=swift_src,
+                )
+                if swift_photo:
+                    existing_keys = {
+                        photometry_dedupe_key(p)
+                        for p in event.get("photometry", [])
+                        if isinstance(p, dict)
+                    }
+                    swift_added = 0
+                    for p in swift_photo:
+                        pkey = photometry_dedupe_key(p)
+                        if pkey not in existing_keys:
+                            event.setdefault("photometry", []).append(p)
+                            existing_keys.add(pkey)
+                            swift_added += 1
+                    if swift_added:
+                        event["photometry"].sort(key=lambda x: float(x.get("time", 0)))
+                    event.setdefault("photometry_ingest", {})["swift_uvot"] = {
+                        "status": "ok",
+                        "file": swift_fname,
+                        "n_added": swift_added,
+                        "n_points": len(swift_photo),
+                    }
+                else:
+                    # Drop unused Swift source if we just added it and found no file
+                    if event.get("sources") and event["sources"][-1].get("alias") == swift_src:
+                        if not any(
+                            str(p.get("source", "")) == swift_src
+                            for p in event.get("photometry", [])
+                            if isinstance(p, dict)
+                        ):
+                            event["sources"].pop()
+                    event.setdefault("photometry_ingest", {})["swift_uvot"] = {"status": "empty"}
+            except Exception as exc:
+                logger.warning("Swift UVOT SOUSA enrich failed for %s: %s", clean_name, exc)
+                event.setdefault("photometry_ingest", {})["swift_uvot"] = {
+                    "status": "error",
+                    "error": str(exc),
+                }
+
+            # Fetch Pan-STARRS1 / YSE DR1 optical photometry (g, r, i, z)
+            try:
+                yse_aliases = [
+                    str(a.get("value", "")).strip()
+                    for a in event.get("alias", [])
+                    if isinstance(a, dict) and a.get("value")
+                ]
+                yse_src = _get_or_add_source(
+                    event,
+                    name="YSE DR1 / Pan-STARRS1",
+                    bibcode=YSE_DR1_BIBCODE,
+                    reference=YSE_DR1_REFERENCE,
+                    url=YSE_DR1_HOMEPAGE,
+                    secondary=True,
+                )
+                yse_meta, yse_photo = get_yse_dr1_photometry(
+                    clean_name,
+                    aliases=yse_aliases,
+                    source_alias=yse_src,
+                )
+                if yse_photo:
+                    existing_keys = {
+                        photometry_dedupe_key(p)
+                        for p in event.get("photometry", [])
+                        if isinstance(p, dict)
+                    }
+                    yse_added = 0
+                    for p in yse_photo:
+                        pkey = photometry_dedupe_key(p)
+                        if pkey not in existing_keys:
+                            event.setdefault("photometry", []).append(p)
+                            existing_keys.add(pkey)
+                            yse_added += 1
+                    if yse_added:
+                        event["photometry"].sort(key=lambda x: float(x.get("time", 0)))
+                    if yse_meta.get("host") and not event.get("host"):
+                        event["host"] = [{"value": yse_meta["host"], "source": yse_src}]
+                    if yse_meta.get("redshift") and not event.get("redshift"):
+                        event["redshift"] = [{"value": yse_meta["redshift"], "source": yse_src}]
+                    event.setdefault("photometry_ingest", {})["yse_ps1"] = {
+                        "status": "ok",
+                        "n_added": yse_added,
+                        "n_points": len(yse_photo),
+                    }
+                else:
+                    if event.get("sources") and event["sources"][-1].get("alias") == yse_src:
+                        if not any(
+                            str(p.get("source", "")) == yse_src
+                            for p in event.get("photometry", [])
+                            if isinstance(p, dict)
+                        ):
+                            event["sources"].pop()
+                    event.setdefault("photometry_ingest", {})["yse_ps1"] = {"status": "empty"}
+            except Exception as exc:
+                logger.warning("YSE DR1 enrich failed for %s: %s", clean_name, exc)
+                event.setdefault("photometry_ingest", {})["yse_ps1"] = {
+                    "status": "error",
+                    "error": str(exc),
+                }
+
+            # Optional Lasair ZTF/LSST broker photometry (when LASAIR_API_TOKEN is set)
+            try:
+                if get_lasair_api_token() and coords_deg is not None:
+                    lasair_src = _get_or_add_source(
+                        event,
+                        name="Lasair ZTF/LSST",
+                        bibcode=LASAIR_BIBCODE,
+                        reference=LASAIR_REFERENCE,
+                        url="https://lasair-ztf.lsst.ac.uk",
+                        secondary=True,
+                    )
+                    lasair_oid, lasair_photo = fetch_lasair_photometry(
+                        clean_name,
+                        ra_deg=coords_deg[0],
+                        dec_deg=coords_deg[1],
+                        source_alias=lasair_src,
+                    )
+                    if lasair_photo:
+                        existing_keys = {
+                            photometry_dedupe_key(p)
+                            for p in event.get("photometry", [])
+                            if isinstance(p, dict)
+                        }
+                        lasair_added = 0
+                        for p in lasair_photo:
+                            pkey = photometry_dedupe_key(p)
+                            if pkey not in existing_keys:
+                                event.setdefault("photometry", []).append(p)
+                                existing_keys.add(pkey)
+                                lasair_added += 1
+                        if lasair_added:
+                            event["photometry"].sort(key=lambda x: float(x.get("time", 0)))
+                        event.setdefault("photometry_ingest", {})["lasair"] = {
+                            "status": "ok",
+                            "object_id": lasair_oid,
+                            "n_added": lasair_added,
+                            "n_points": len(lasair_photo),
+                        }
+                    else:
+                        if event.get("sources") and event["sources"][-1].get("alias") == lasair_src:
+                            event["sources"].pop()
+                        event.setdefault("photometry_ingest", {})["lasair"] = {"status": "empty"}
+                else:
+                    event.setdefault("photometry_ingest", {})["lasair"] = {"status": "unconfigured"}
+            except Exception as exc:
+                logger.warning("Lasair enrich failed for %s: %s", clean_name, exc)
+                event.setdefault("photometry_ingest", {})["lasair"] = {
                     "status": "error",
                     "error": str(exc),
                 }

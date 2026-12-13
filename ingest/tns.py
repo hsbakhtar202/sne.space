@@ -46,7 +46,19 @@ from ingest.gaia_alerts import (
     parse_gaia_lightcurve_csv,
 )
 from ingest.host_resolver import resolve_host_for_coords
+from ingest.panstarrs_yse import (
+    YSE_DR1_BIBCODE,
+    YSE_DR1_HOMEPAGE,
+    YSE_DR1_REFERENCE,
+    get_yse_dr1_photometry,
+)
 from ingest.spectra_utils import merge_spectrum_into_list
+from ingest.swift_uvot import (
+    SOUSA_BIBCODE,
+    SOUSA_HOMEPAGE,
+    SOUSA_REFERENCE,
+    get_swift_uvot_photometry,
+)
 from ingest.tns_spectra import convert_tns_to_astrocats_spectra, search_tns_spectra
 from ingest.tns_photometry import apply_tns_photometry_to_event, photometry_merge
 from ingest.wiserep import convert_wiserep_to_astrocats_spectra, search_wiserep_spectra
@@ -181,6 +193,8 @@ def build_event_dict(
     enrich_asassn: Optional[bool] = None,
     enrich_gaia: Optional[bool] = None,
     enrich_atlas: Optional[bool] = None,
+    enrich_swift: Optional[bool] = None,
+    enrich_yse: Optional[bool] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Transform a TNS row into a full AstroCats JSON event dict."""
     use_fink = enrich_alerce if enrich_fink is None else bool(enrich_fink)
@@ -189,6 +203,8 @@ def build_event_dict(
     use_asassn = enrich_alerce if enrich_asassn is None else bool(enrich_asassn)
     use_gaia = enrich_alerce if enrich_gaia is None else bool(enrich_gaia)
     use_atlas = enrich_alerce if enrich_atlas is None else bool(enrich_atlas)
+    use_swift = enrich_alerce if enrich_swift is None else bool(enrich_swift)
+    use_yse = enrich_alerce if enrich_yse is None else bool(enrich_yse)
     prefix = row.get("name_prefix", "SN").strip() or "SN"
     name = row.get("name", "").strip()
     canonical_name = f"{prefix}{name}"
@@ -639,6 +655,77 @@ def build_event_dict(
         except Exception as exc:
             logger.debug("ATLAS enrich failed in build_event_dict for %s: %s", canonical_name, exc)
             event.setdefault("photometry_ingest", {})["atlas"] = {"status": "error", "error": str(exc)}
+
+    # Optional Enrichment: Swift UVOT / SOUSA UV-Optical Photometry
+    if use_swift:
+        try:
+            swift_alias = str(source_counter)
+            swift_fname, swift_photo = get_swift_uvot_photometry(
+                canonical_name,
+                aliases=alias_list,
+                source_alias=swift_alias,
+            )
+            if swift_photo:
+                sources.append({
+                    "name": "Swift UVOT (SOUSA)",
+                    "bibcode": SOUSA_BIBCODE,
+                    "reference": SOUSA_REFERENCE,
+                    "url": SOUSA_HOMEPAGE,
+                    "secondary": True,
+                    "alias": swift_alias,
+                })
+                source_counter += 1
+                before = len(photometry)
+                photometry = photometry_merge(photometry, swift_photo)
+                event["photometry"] = photometry
+                event.setdefault("photometry_ingest", {})["swift_uvot"] = {
+                    "status": "ok",
+                    "file": swift_fname,
+                    "n_added": max(0, len(photometry) - before),
+                    "n_points": len(swift_photo),
+                }
+            else:
+                event.setdefault("photometry_ingest", {})["swift_uvot"] = {"status": "empty"}
+        except Exception as exc:
+            logger.debug("Swift UVOT enrich failed in build_event_dict for %s: %s", canonical_name, exc)
+            event.setdefault("photometry_ingest", {})["swift_uvot"] = {"status": "error", "error": str(exc)}
+
+    # Optional Enrichment: Pan-STARRS1 / YSE DR1 (2019-2022 optical g/r/i/z)
+    if use_yse:
+        try:
+            yse_alias = str(source_counter)
+            yse_meta, yse_photo = get_yse_dr1_photometry(
+                canonical_name,
+                aliases=alias_list,
+                source_alias=yse_alias,
+            )
+            if yse_photo:
+                sources.append({
+                    "name": "YSE DR1 / Pan-STARRS1",
+                    "bibcode": YSE_DR1_BIBCODE,
+                    "reference": YSE_DR1_REFERENCE,
+                    "url": YSE_DR1_HOMEPAGE,
+                    "secondary": True,
+                    "alias": yse_alias,
+                })
+                source_counter += 1
+                before = len(photometry)
+                photometry = photometry_merge(photometry, yse_photo)
+                event["photometry"] = photometry
+                if yse_meta.get("host") and not event.get("host"):
+                    event["host"] = [{"value": yse_meta["host"], "source": yse_alias}]
+                if yse_meta.get("redshift") and not event.get("redshift"):
+                    event["redshift"] = [{"value": yse_meta["redshift"], "source": yse_alias}]
+                event.setdefault("photometry_ingest", {})["yse_ps1"] = {
+                    "status": "ok",
+                    "n_added": max(0, len(photometry) - before),
+                    "n_points": len(yse_photo),
+                }
+            else:
+                event.setdefault("photometry_ingest", {})["yse_ps1"] = {"status": "empty"}
+        except Exception as exc:
+            logger.debug("YSE DR1 enrich failed in build_event_dict for %s: %s", canonical_name, exc)
+            event.setdefault("photometry_ingest", {})["yse_ps1"] = {"status": "error", "error": str(exc)}
 
     # TNS object photometry (detections + upper limits). Always attempted so an
     # ALeRCE miss cannot erase real TNS observations for fresh ZTF alerts.

@@ -1119,6 +1119,84 @@ MCP_TOOLS = [
         "annotations": {"readOnlyHint": True}
     },
     {
+        "name": "list_spectra",
+        "title": "List Spectral Epochs",
+        "description": "List all available optical/NIR spectral epochs for a supernova (MJD, telescope, instrument, flux calibration units, wavelength coverage, observer, airmass, and ADS bibcodes) without transferring raw flux arrays.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Supernova name or IAU designation (e.g. SN2024ggi, SN2023ixf)"
+                }
+            },
+            "required": ["name"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "fit_lightcurve",
+        "title": "Fit Parametric Light Curve (Bazin)",
+        "description": "Fit a Bazin et al. (2009) parametric supernova light curve to optical photometry, returning analytic peak epoch (t_max MJD), apparent & dereddened absolute peak magnitude, rest-frame delta_m15 decline rate, rise/fall timescales, reduced chi-squared, and sampled model curve.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Supernova name or IAU designation (e.g. SN2024ggi, SN2011fe)"
+                },
+                "band": {
+                    "type": "string",
+                    "description": "Optional photometric passband (e.g. g, r, V, o, B). Defaults to best-sampled optical band."
+                }
+            },
+            "required": ["name"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "compute_bolometric_sed",
+        "title": "Compute Blackbody SED & Bolometric Light Curve",
+        "description": "Fit Milky-Way extinction-corrected Planck blackbody SEDs across multi-band UVOT/optical/NIR epochs to derive photospheric temperature T_eff(t), photospheric radius R_ph(t), bolometric luminosity L_bol(t), and integrated radiated energy E_rad.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Supernova name or IAU designation (e.g. SN2023ixf, SN2011fe)"
+                },
+                "bin_days": {
+                    "type": "number",
+                    "description": "Night clustering window in days (default 1.5)",
+                    "default": 1.5
+                }
+            },
+            "required": ["name"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "measure_spectral_lines",
+        "title": "Measure Spectral Line Ejecta Velocities",
+        "description": "Measure rest-frame absorption-minimum expansion velocities (km/s) and pseudo-equivalent widths (pEW in Angstroms) for canonical SN diagnostic lines (Si II 6355, H-alpha, H-beta, He I 5876, Fe II 5169, Ca II, O I 7774) on a spectrum.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Supernova name or IAU designation (e.g. SN2024ggi, SN2011fe)"
+                },
+                "epoch_index": {
+                    "type": "integer",
+                    "description": "Spectrum epoch index to analyze (default 0)",
+                    "default": 0
+                }
+            },
+            "required": ["name"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
         "name": "get_spectra",
         "title": "Get Calibrated Spectra",
         "description": "Retrieve calibrated 1D optical spectra (wavelength in Angstroms, flux, epoch/phase, instrument) for a supernova.",

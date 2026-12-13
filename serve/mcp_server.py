@@ -672,5 +672,82 @@ def get_spectra(name: str, epoch_index: int = 0) -> Dict[str, Any]:
     return get_spectrum(name=name, epoch_index=epoch_index)
 
 
+def _read_event_dict(name: str) -> tuple[str, Optional[Dict[str, Any]]]:
+    resolved, _ = _resolve_event(name)
+    canon_name = resolved or name
+    _, fp = _find_event_file(canon_name)
+    if not fp or not fp.is_file():
+        return canon_name, None
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        ev_data = next(iter(raw.values())) if len(raw) == 1 else raw.get(canon_name, {})
+        return canon_name, ev_data if isinstance(ev_data, dict) else None
+    except Exception:
+        return canon_name, None
+
+
+@mcp.tool()
+def list_spectra(name: str) -> Dict[str, Any]:
+    """List all spectral epochs and metadata for a supernova without raw flux arrays.
+
+    Args:
+        name: Name of the supernova (e.g. 'SN2024ggi', 'SN2023ixf').
+    """
+    from serve.astro_analysis import summarize_spectra_catalog
+
+    canon_name, ev_data = _read_event_dict(name)
+    if ev_data is None:
+        return {"error": f"Supernova '{name}' not found in catalog."}
+    return summarize_spectra_catalog(canon_name, ev_data)
+
+
+@mcp.tool()
+def fit_lightcurve(name: str, band: Optional[str] = None) -> Dict[str, Any]:
+    """Fit a Bazin et al. (2009) parametric light curve to derive peak epoch, magnitude, and delta_m15.
+
+    Args:
+        name: Name of the supernova (e.g. 'SN2024ggi', 'SN2011fe').
+        band: Optional filter band (e.g. 'g', 'r', 'V', 'o'). Defaults to best-sampled optical band.
+    """
+    from serve.astro_analysis import fit_bazin_lightcurve
+
+    canon_name, ev_data = _read_event_dict(name)
+    if ev_data is None:
+        return {"error": f"Supernova '{name}' not found in catalog."}
+    return fit_bazin_lightcurve(canon_name, ev_data, band=band)
+
+
+@mcp.tool()
+def compute_bolometric_sed(name: str, bin_days: float = 1.5) -> Dict[str, Any]:
+    """Fit extinction-corrected multi-band Planck blackbody SEDs to compute T_eff(t), R_ph(t), and L_bol(t).
+
+    Args:
+        name: Name of the supernova (e.g. 'SN2023ixf', 'SN2011fe').
+        bin_days: Multi-band epoch clustering window in days (default 1.5).
+    """
+    from serve.astro_analysis import compute_bolometric_sed as _compute_sed
+
+    canon_name, ev_data = _read_event_dict(name)
+    if ev_data is None:
+        return {"error": f"Supernova '{name}' not found in catalog."}
+    return _compute_sed(canon_name, ev_data, bin_days=max(0.25, min(7.0, float(bin_days))))
+
+
+@mcp.tool()
+def measure_spectral_lines(name: str, epoch_index: int = 0) -> Dict[str, Any]:
+    """Measure rest-frame absorption-minimum ejecta velocities (km/s) and pEW (Angstrom) for SN lines.
+
+    Args:
+        name: Name of the supernova (e.g. 'SN2024ggi', 'SN2011fe').
+        epoch_index: Spectrum epoch index to analyze (default 0).
+    """
+    from serve.astro_analysis import measure_spectral_lines as _measure_lines
+
+    canon_name, ev_data = _read_event_dict(name)
+    if ev_data is None:
+        return {"error": f"Supernova '{name}' not found in catalog."}
+    return _measure_lines(canon_name, ev_data, epoch_index=int(epoch_index))
+
+
 if __name__ == "__main__":
     mcp.run()
