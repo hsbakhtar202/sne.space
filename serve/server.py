@@ -2693,13 +2693,21 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                     data = spec.get("data", [])
                     wavelengths = []
                     fluxes = []
+                    flux_errors = []
                     for row in data:
                         if isinstance(row, list) and len(row) >= 2:
                             try:
-                                wavelengths.append(float(row[0]))
-                                fluxes.append(float(row[1]))
+                                w_v = float(row[0])
+                                f_v = float(row[1])
                             except (ValueError, TypeError):
                                 continue
+                            wavelengths.append(w_v)
+                            fluxes.append(f_v)
+                            if len(row) >= 3:
+                                try:
+                                    flux_errors.append(float(row[2]))
+                                except (ValueError, TypeError):
+                                    flux_errors.append(None)
                     res = {
                         "name": canon_name,
                         "epoch_index": epoch_index,
@@ -2708,10 +2716,23 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                         "telescope": spec.get("telescope"),
                         "instrument": spec.get("instrument"),
                         "source": spec.get("source"),
+                        "u_wavelengths": spec.get("u_wavelengths", "Angstrom"),
+                        "u_fluxes": spec.get("u_fluxes", "Uncalibrated"),
                         "num_data_points": len(wavelengths),
                         "wavelength_angstroms": wavelengths[:1000],
                         "flux": fluxes[:1000],
                     }
+                    if flux_errors and any(e is not None for e in flux_errors):
+                        res["u_errors"] = spec.get("u_errors") or res["u_fluxes"]
+                        res["flux_error"] = flux_errors[:1000]
+                    for meta_k in (
+                        "observer", "reducer", "survey", "wl_medium",
+                        "extinction_corrected", "flux_calibrated_by",
+                        "spec_quality", "exptime", "airmass", "slit",
+                        "grism", "grating", "publish", "fits_url",
+                    ):
+                        if spec.get(meta_k):
+                            res[meta_k] = spec[meta_k]
 
         elif tool_name in ("calculate_cosmology", "cosmology"):
             z = float(args.get("z", 0))
@@ -5451,7 +5472,9 @@ class Handler(SimpleHTTPRequestHandler):
             if combined_resp:
                 # Spectra data CSV
                 if quantity == "spectra" and sub_attr == "data":
-                    out_lines = ["wavelength,flux"] + combined_csv_rows
+                    has_err_col = any(r.count(",") >= 2 for r in combined_csv_rows)
+                    hdr = "wavelength,flux,flux_error" if has_err_col else "wavelength,flux"
+                    out_lines = [hdr] + combined_csv_rows
                     self._send(200, "text/csv; charset=utf-8", "\n".join(out_lines).encode("utf-8"))
                     return
 

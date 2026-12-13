@@ -31,6 +31,7 @@ from ingest.fink import (
     resolve_tns_via_fink,
 )
 from ingest.host_resolver import resolve_host_for_coords
+from ingest.spectra_utils import merge_spectrum_into_list
 from ingest.tns import build_event_dict, stream_tns_rows
 from ingest.tns_spectra import convert_tns_to_astrocats_spectra, is_duplicate_spectrum, search_tns_spectra
 from ingest.wiserep import convert_wiserep_to_astrocats_spectra, search_wiserep_spectra
@@ -809,31 +810,18 @@ def enrich_event(
                     "error": str(exc),
                 }
 
-        # Fetch TNS and WISeREP spectra
+        # Fetch WISeREP and TNS spectra (WISeREP first because it carries
+        # richer calibration, extinction, wavelength-medium, and bibcode provenance;
+        # merge_spectrum_into_list also upgrades lower-metadata duplicates in-place).
         if fetch_spectra:
             tns_id = clean_name[2:] if clean_name.startswith(("SN", "AT")) else clean_name
             current_spectra = event.setdefault("spectra", [])
-
-            # 1. Query TNS directly for public classification spectra
             try:
-                print(f"Querying TNS for {tns_id} classification spectra...")
-                trows = search_tns_spectra(tns_id, max_cache_age=broker_cache_age)
-                if trows:
-                    tns_alias = _get_or_add_source(
-                        event,
-                        name="Transient Name Server",
-                        url=f"https://www.wis-tns.org/object/{tns_id}",
-                        secondary=True,
-                    )
-                    tspecs = convert_tns_to_astrocats_spectra(trows, source_alias=tns_alias, max_spectra=5)
-                    print(f"Retrieved {len(tspecs)} spectra from TNS.")
-                    for s in tspecs:
-                        if not is_duplicate_spectrum(s, current_spectra):
-                            current_spectra.append(s)
-            except Exception as e:
-                logger.warning(f"TNS spectra query failed for {tns_id}: {e}")
+                max_spec = int(os.environ.get("SNE_MAX_SPECTRA_PER_SOURCE", "50"))
+            except ValueError:
+                max_spec = 50
 
-            # 2. Query WISeREP (merge any non-duplicate calibrated spectra)
+            # 1. Query WISeREP (published + calibrated + multi-epoch spectra)
             try:
                 print(f"Querying WISeREP for {tns_id} spectra...")
                 wrows = search_wiserep_spectra(tns_id, max_cache_age=broker_cache_age)
@@ -846,13 +834,59 @@ def enrich_event(
                         url="https://www.wiserep.org",
                         secondary=True,
                     )
-                    specs = convert_wiserep_to_astrocats_spectra(wrows, source_alias=src_alias, max_spectra=5)
+
+                    def _resolve_publish_bibcode(bib: str) -> Optional[str]:
+                        return _get_or_add_source(
+                            event,
+                            name=bib,
+                            bibcode=bib,
+                            url=f"https://ui.adsabs.harvard.edu/abs/{bib}",
+                            secondary=False,
+                        )
+
+                    specs = convert_wiserep_to_astrocats_spectra(
+                        wrows,
+                        source_alias=src_alias,
+                        max_spectra=max_spec,
+                        source_resolver=_resolve_publish_bibcode,
+                    )
                     print(f"Retrieved {len(specs)} spectra from WISeREP.")
                     for s in specs:
-                        if not is_duplicate_spectrum(s, current_spectra):
-                            current_spectra.append(s)
+                        merge_spectrum_into_list(s, current_spectra)
             except Exception as e:
                 logger.warning(f"WISeREP spectra query failed for {tns_id}: {e}")
+
+            # 2. Query TNS directly for fresh classification spectra not yet mirrored on WISeREP
+            try:
+                print(f"Querying TNS for {tns_id} classification spectra...")
+                trows = search_tns_spectra(tns_id, max_cache_age=broker_cache_age)
+                if trows:
+                    tns_alias = _get_or_add_source(
+                        event,
+                        name="Transient Name Server",
+                        url=f"https://www.wis-tns.org/object/{tns_id}",
+                        secondary=True,
+                    )
+                    tspecs = convert_tns_to_astrocats_spectra(
+                        trows,
+                        source_alias=tns_alias,
+                        max_spectra=max_spec,
+                    )
+                    print(f"Retrieved {len(tspecs)} spectra from TNS.")
+                    for s in tspecs:
+                        merge_spectrum_into_list(s, current_spectra)
+            except Exception as e:
+                logger.warning(f"TNS spectra query failed for {tns_id}: {e}")
+
+            # Keep spectra sorted chronologically by MJD when parseable
+            def _spec_sort_key(sp: Dict[str, Any]) -> Tuple[int, float]:
+                try:
+                    return (0, float(sp.get("time", "")))
+                except (ValueError, TypeError):
+                    return (1, 0.0)
+
+            if len(current_spectra) > 1:
+                current_spectra.sort(key=_spec_sort_key)
 
         # Resolve Host Galaxy & Host Redshift (SIMBAD TAP + VizieR GLADE+) before cosmology
         # so newly discovered host redshifts immediately unlock luminosity distance & peak M_abs.

@@ -1657,9 +1657,19 @@ def render_pro_cockpit(
             except Exception:
                 continue
 
-    # Prepare first few spectra for client-side plotting
+    # Prepare up to 8 evenly spaced epochs across the full spectral sequence for client-side plotting
     spec_samples = []
-    for s in spectra[:5]:
+    if len(spectra) <= 8:
+        plot_specs = list(spectra)
+    else:
+        idxs = [round(i * (len(spectra) - 1) / 7) for i in range(8)]
+        seen_i = set()
+        plot_specs = []
+        for idx in idxs:
+            if idx not in seen_i:
+                seen_i.add(idx)
+                plot_specs.append(spectra[idx])
+    for s in plot_specs:
         s_data = s.get("data", [])
         if s_data:
             pts = []
@@ -1674,9 +1684,15 @@ def render_pro_cockpit(
                 except Exception:
                     continue
             if pts:
+                tel_label = str(s.get("telescope", s.get("instrument", "Observatory")))
+                u_fl = str(s.get("u_fluxes", "") or "")
+                if u_fl.lower() == "uncalibrated":
+                    tel_label += " · uncal"
+                elif u_fl and u_fl != "erg/s/cm^2/Angstrom":
+                    tel_label += f" · {u_fl}"
                 spec_samples.append({
                     "time": str(s.get("time", "")),
-                    "tel": str(s.get("telescope", s.get("instrument", "Observatory"))),
+                    "tel": tel_label,
                     "data": pts,
                 })
 

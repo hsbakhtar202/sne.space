@@ -339,13 +339,21 @@ def get_spectrum(name: str, epoch_index: int = 0) -> Dict[str, Any]:
 
     wavelengths = []
     fluxes = []
+    flux_errors = []
     for row in data:
         if isinstance(row, list) and len(row) >= 2:
             try:
-                wavelengths.append(float(row[0]))
-                fluxes.append(float(row[1]))
+                w_v = float(row[0])
+                f_v = float(row[1])
             except (ValueError, TypeError):
                 continue
+            wavelengths.append(w_v)
+            fluxes.append(f_v)
+            if len(row) >= 3:
+                try:
+                    flux_errors.append(float(row[2]))
+                except (ValueError, TypeError):
+                    flux_errors.append(None)
 
     res = {
         "name": canon_name,
@@ -355,10 +363,23 @@ def get_spectrum(name: str, epoch_index: int = 0) -> Dict[str, Any]:
         "telescope": spec.get("telescope"),
         "instrument": spec.get("instrument"),
         "source": spec.get("source"),
+        "u_wavelengths": spec.get("u_wavelengths", "Angstrom"),
+        "u_fluxes": spec.get("u_fluxes", "Uncalibrated"),
         "num_data_points": len(wavelengths),
         "wavelength_angstroms": wavelengths[:1000],  # capped for network payload
         "flux": fluxes[:1000],
     }
+    if flux_errors and any(e is not None for e in flux_errors):
+        res["u_errors"] = spec.get("u_errors") or res["u_fluxes"]
+        res["flux_error"] = flux_errors[:1000]
+    for meta_k in (
+        "observer", "reducer", "survey", "wl_medium",
+        "extinction_corrected", "flux_calibrated_by",
+        "spec_quality", "exptime", "airmass", "slit",
+        "grism", "grating", "publish", "fits_url",
+    ):
+        if spec.get(meta_k):
+            res[meta_k] = spec[meta_k]
     record_mcp_invocation(
         tool="get_spectrum",
         agent="FastMCP-Agent",
