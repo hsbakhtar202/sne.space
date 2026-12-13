@@ -55,6 +55,7 @@ from ingest.panstarrs_yse import (
     YSE_DR1_HOMEPAGE,
     YSE_DR1_REFERENCE,
     fetch_lasair_photometry,
+    fetch_lasair_sherlock,
     get_lasair_api_token,
     get_yse_dr1_photometry,
 )
@@ -1178,6 +1179,54 @@ def enrich_event(
                         if event.get("sources") and event["sources"][-1].get("alias") == lasair_src:
                             event["sources"].pop()
                         event.setdefault("photometry_ingest", {})["lasair"] = {"status": "empty"}
+
+                    # All-sky Sherlock contextual host & direct NED-D distance classifier
+                    sherlock = fetch_lasair_sherlock(
+                        clean_name,
+                        ra_deg=coords_deg[0],
+                        dec_deg=coords_deg[1],
+                    )
+                    if sherlock:
+                        sh_src = _get_or_add_source(
+                            event,
+                            name="Lasair / Sherlock",
+                            bibcode=LASAIR_BIBCODE,
+                            reference=LASAIR_REFERENCE,
+                            url="https://lasair-ztf.lsst.ac.uk",
+                            secondary=True,
+                        )
+                        event["sherlock"] = sherlock
+                        if sherlock.get("host") and not event.get("host"):
+                            event["host"] = [{"value": str(sherlock["host"]), "derived": True, "source": sh_src}]
+                        if sherlock.get("separation_arcsec") is not None and not event.get("hostoffsetang"):
+                            event["hostoffsetang"] = [{
+                                "value": f"{float(sherlock['separation_arcsec']):.2f}",
+                                "u_value": "arcsec",
+                                "derived": True,
+                                "source": sh_src,
+                            }]
+                        if sherlock.get("z") and float(sherlock["z"]) > 0 and not event.get("redshift"):
+                            event["redshift"] = [{
+                                "value": f"{float(sherlock['z']):.6g}",
+                                "kind": "host",
+                                "derived": True,
+                                "source": sh_src,
+                            }]
+                        # Direct Cepheid/TRGB/NED-D distance beats Hubble-flow for nearby galaxies!
+                        dd_mpc = sherlock.get("direct_distance_mpc")
+                        if dd_mpc is not None and float(dd_mpc) > 0:
+                            existing_ld = event.get("lumdist") or []
+                            has_direct = any(
+                                isinstance(x, dict) and x.get("kind") == "direct_distance"
+                                for x in existing_ld
+                            )
+                            if not has_direct:
+                                event["lumdist"] = [{
+                                    "value": f"{float(dd_mpc):.2f}",
+                                    "u_value": "Mpc",
+                                    "kind": "direct_distance",
+                                    "source": sh_src,
+                                }] + [x for x in existing_ld if isinstance(x, dict)]
                 else:
                     event.setdefault("photometry_ingest", {})["lasair"] = {"status": "unconfigured"}
             except Exception as exc:

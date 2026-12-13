@@ -31,6 +31,10 @@ services:
       # Operator password for /logs, /api/stats, and /api/internal/*.
       # Set SNE_HEALTH_AUTH in EasyPanel's Environment tab (never hardcode here).
       - SNE_HEALTH_AUTH=${SNE_HEALTH_AUTH:-}
+      # Optional survey API tokens (set in EasyPanel's Environment tab, never hardcode here).
+      - ATLAS_API_TOKEN=${ATLAS_API_TOKEN:-}
+      - LASAIR_API_TOKEN=${LASAIR_API_TOKEN:-}
+      - SNE_GAIA_INDEX_DOWNLOAD=${SNE_GAIA_INDEX_DOWNLOAD:-1}
       # Cap simultaneous cold renders. A 38 MB event JSON peaks ~290 MB RSS, so
       # unbounded cold concurrency OOM-killed the container at 8 simultaneous large
       # renders (measured: 6 -> 1011 MB peak vs a 1200 MB limit). 4 leaves ~190 MB

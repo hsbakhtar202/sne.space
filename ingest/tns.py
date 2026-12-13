@@ -47,9 +47,14 @@ from ingest.gaia_alerts import (
 )
 from ingest.host_resolver import resolve_host_for_coords
 from ingest.panstarrs_yse import (
+    LASAIR_BIBCODE,
+    LASAIR_REFERENCE,
     YSE_DR1_BIBCODE,
     YSE_DR1_HOMEPAGE,
     YSE_DR1_REFERENCE,
+    fetch_lasair_photometry,
+    fetch_lasair_sherlock,
+    get_lasair_api_token,
     get_yse_dr1_photometry,
 )
 from ingest.spectra_utils import merge_spectrum_into_list
@@ -726,6 +731,74 @@ def build_event_dict(
         except Exception as exc:
             logger.debug("YSE DR1 enrich failed in build_event_dict for %s: %s", canonical_name, exc)
             event.setdefault("photometry_ingest", {})["yse_ps1"] = {"status": "error", "error": str(exc)}
+
+    # Optional Enrichment: Lasair ZTF Forced Photometry & All-Sky Sherlock Classifier
+    if use_yse and ra_val is not None and dec_val is not None:
+        try:
+            if get_lasair_api_token():
+                lasair_alias = str(source_counter)
+                lasair_oid, lasair_photo = fetch_lasair_photometry(
+                    canonical_name,
+                    ra_deg=ra_val,
+                    dec_deg=dec_val,
+                    source_alias=lasair_alias,
+                )
+                if lasair_photo:
+                    sources.append({
+                        "name": "Lasair ZTF/LSST",
+                        "bibcode": LASAIR_BIBCODE,
+                        "reference": LASAIR_REFERENCE,
+                        "url": "https://lasair-ztf.lsst.ac.uk",
+                        "secondary": True,
+                        "alias": lasair_alias,
+                    })
+                    source_counter += 1
+                    before = len(photometry)
+                    photometry = photometry_merge(photometry, lasair_photo)
+                    event["photometry"] = photometry
+                    event.setdefault("photometry_ingest", {})["lasair"] = {
+                        "status": "ok",
+                        "object_id": lasair_oid,
+                        "n_added": max(0, len(photometry) - before),
+                        "n_points": len(lasair_photo),
+                    }
+                else:
+                    event.setdefault("photometry_ingest", {})["lasair"] = {"status": "empty"}
+
+                sherlock = fetch_lasair_sherlock(canonical_name, ra_deg=ra_val, dec_deg=dec_val)
+                if sherlock:
+                    sh_alias = str(source_counter)
+                    sources.append({
+                        "name": "Lasair / Sherlock",
+                        "bibcode": LASAIR_BIBCODE,
+                        "reference": LASAIR_REFERENCE,
+                        "url": "https://lasair-ztf.lsst.ac.uk",
+                        "secondary": True,
+                        "alias": sh_alias,
+                    })
+                    source_counter += 1
+                    event["sherlock"] = sherlock
+                    if sherlock.get("host") and not event.get("host"):
+                        event["host"] = [{"value": str(sherlock["host"]), "derived": True, "source": sh_alias}]
+                    if sherlock.get("separation_arcsec") is not None and not event.get("hostoffsetang"):
+                        event["hostoffsetang"] = [{
+                            "value": f"{float(sherlock['separation_arcsec']):.2f}",
+                            "u_value": "arcsec",
+                            "derived": True,
+                            "source": sh_alias,
+                        }]
+                    if sherlock.get("z") and float(sherlock["z"]) > 0 and not event.get("redshift"):
+                        event["redshift"] = [{
+                            "value": f"{float(sherlock['z']):.6g}",
+                            "kind": "host",
+                            "derived": True,
+                            "source": sh_alias,
+                        }]
+            else:
+                event.setdefault("photometry_ingest", {})["lasair"] = {"status": "unconfigured"}
+        except Exception as exc:
+            logger.debug("Lasair/Sherlock enrich failed in build_event_dict for %s: %s", canonical_name, exc)
+            event.setdefault("photometry_ingest", {})["lasair"] = {"status": "error", "error": str(exc)}
 
     # TNS object photometry (detections + upper limits). Always attempted so an
     # ALeRCE miss cannot erase real TNS observations for fresh ZTF alerts.

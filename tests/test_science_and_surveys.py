@@ -74,6 +74,40 @@ OBS: 59103.250 z 101 10.0 20.0 NA NA
     oid, lphoto = panstarrs_yse.fetch_lasair_photometry("SN2026test", 180.0, 20.0)
     assert oid is None and lphoto == []
 
+    # Lasair forcedphot + Sherlock parsers handle real Lasair schemas
+    lasair_payload = {
+        "objectId": "ZTF23aaklqou",
+        "candidates": [{"jd": 2460280.5, "fid": 1, "magpsf": 15.2, "sigmapsf": 0.04}],
+        "forcedphot": [
+            {"jd": 2460288.5, "fid": 1, "forcediffimflux": 1000.0, "forcediffimfluxunc": 20.0, "magzpsci": 26.3},
+            {"jd": 2460200.5, "fid": 2, "forcediffimflux": 5.0, "forcediffimfluxunc": 25.0, "magzpsci": 26.3},
+        ],
+    }
+    oid_p, lp = panstarrs_yse.parse_lasair_object_payload(lasair_payload, source_alias="8")
+    assert oid_p == "ZTF23aaklqou"
+    assert len(lp) == 3
+    assert lp[0]["upperlimit"] is True and lp[0]["band"] == "r"
+    assert lp[2]["upperlimit"] is False and math.isclose(float(lp[2]["magnitude"]), 26.3 - 2.5 * math.log10(1000.0), abs_tol=1e-3)
+
+    sh_payload = {
+        "classifications": {"transient_00000": ["SN", "Associated with <em>NGC3621</em> at 6.7 Mpc."]},
+        "crossmatches": [{
+            "association_type": "SN",
+            "catalogue_table_name": "NED D/LASR",
+            "catalogue_object_id": "NGC3621",
+            "separationArcsec": 110.05,
+            "physical_separation_kpc": 3.59,
+            "direct_distance": 6.73,
+            "z": 0.002,
+        }],
+    }
+    sh = panstarrs_yse.parse_lasair_sherlock_payload(sh_payload)
+    assert sh is not None
+    assert sh["classification"] == "SN"
+    assert sh["host"] == "NGC3621"
+    assert math.isclose(sh["direct_distance_mpc"], 6.73, abs_tol=1e-3)
+    assert "<em>" not in sh["description"]
+
 
 def test_backfill_all_sky_candidate_priority_and_dry_run(tmp_path: Path) -> None:
     sub = tmp_path / "sne-2024-2024"

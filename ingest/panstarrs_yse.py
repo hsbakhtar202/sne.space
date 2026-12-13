@@ -332,6 +332,138 @@ def get_lasair_api_token() -> Optional[str]:
     return None
 
 
+def parse_lasair_object_payload(
+    payload: Dict[str, Any],
+    source_alias: str = "1",
+) -> Tuple[Optional[str], List[Dict[str, Any]]]:
+    """Parse Lasair ``/api/object/`` payload (both ``candidates`` and ``forcedphot``)."""
+    if not isinstance(payload, dict):
+        return None, []
+
+    oid = payload.get("_lasair_objectId") or payload.get("objectId")
+    photometry: List[Dict[str, Any]] = []
+    fid_map = {1: "g", 2: "r", 3: "i"}
+
+    # 1. Alert packet detections & non-detection limits
+    for c in payload.get("candidates") or []:
+        if not isinstance(c, dict):
+            continue
+        jd = c.get("jd")
+        fid = c.get("fid")
+        band = fid_map.get(int(fid)) if fid in (1, 2, 3, "1", "2", "3") else None
+        if jd is None or band is None:
+            continue
+        try:
+            mjd = float(jd) - 2400000.5
+        except (TypeError, ValueError):
+            continue
+        mag = c.get("magpsf")
+        emag = c.get("sigmapsf")
+        lim = c.get("diffmaglim")
+        if mag is not None:
+            try:
+                mv = float(mag)
+                if not (5.0 < mv < 35.0):
+                    continue
+                entry: Dict[str, Any] = {
+                    "time": f"{mjd:.5f}",
+                    "u_time": "MJD",
+                    "band": band,
+                    "magnitude": f"{mv:.4f}",
+                    "system": "AB",
+                    "telescope": "P48",
+                    "instrument": "ZTF",
+                    "survey": "Lasair",
+                    "upperlimit": False,
+                    "source": source_alias,
+                }
+                if emag is not None:
+                    entry["e_magnitude"] = f"{float(emag):.4f}"
+                photometry.append(entry)
+            except (TypeError, ValueError):
+                continue
+        elif lim is not None:
+            try:
+                lv = float(lim)
+                if 5.0 < lv < 35.0:
+                    photometry.append({
+                        "time": f"{mjd:.5f}",
+                        "u_time": "MJD",
+                        "band": band,
+                        "magnitude": f"{lv:.4f}",
+                        "system": "AB",
+                        "telescope": "P48",
+                        "instrument": "ZTF",
+                        "survey": "Lasair",
+                        "upperlimit": True,
+                        "kind": "non_detection",
+                        "source": source_alias,
+                    })
+            except (TypeError, ValueError):
+                continue
+
+    # 2. ZTF Forced Photometry (forcediffimflux / forcediffimfluxunc + magzpsci)
+    for fp in payload.get("forcedphot") or []:
+        if not isinstance(fp, dict):
+            continue
+        jd = fp.get("jd")
+        fid = fp.get("fid")
+        band = fid_map.get(int(fid)) if fid in (1, 2, 3, "1", "2", "3") else None
+        flux = fp.get("forcediffimflux")
+        flux_unc = fp.get("forcediffimfluxunc")
+        zp = fp.get("magzpsci")
+        if jd is None or band is None or flux is None or flux_unc is None or zp is None:
+            continue
+        try:
+            mjd = float(jd) - 2400000.5
+            fl = float(flux)
+            fl_u = float(flux_unc)
+            zp_v = float(zp)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(mjd) and math.isfinite(fl) and math.isfinite(fl_u) and math.isfinite(zp_v)):
+            continue
+        if fl_u <= 0 or zp_v <= 10.0:
+            continue
+        if fl >= 3.0 * fl_u:
+            mv = zp_v - 2.5 * math.log10(fl)
+            ev = (2.5 / math.log(10.0)) * (fl_u / fl)
+            if 5.0 < mv < 35.0:
+                photometry.append({
+                    "time": f"{mjd:.5f}",
+                    "u_time": "MJD",
+                    "band": band,
+                    "magnitude": f"{mv:.4f}",
+                    "e_magnitude": f"{ev:.4f}",
+                    "system": "AB",
+                    "telescope": "P48",
+                    "instrument": "ZTF",
+                    "survey": "Lasair Forced",
+                    "upperlimit": False,
+                    "source": source_alias,
+                })
+        else:
+            lv = zp_v - 2.5 * math.log10(3.0 * fl_u)
+            if 5.0 < lv < 35.0:
+                photometry.append({
+                    "time": f"{mjd:.5f}",
+                    "u_time": "MJD",
+                    "band": band,
+                    "magnitude": f"{lv:.4f}",
+                    "system": "AB",
+                    "telescope": "P48",
+                    "instrument": "ZTF",
+                    "survey": "Lasair Forced",
+                    "upperlimit": True,
+                    "upperlimitsigma": "3",
+                    "kind": "non_detection",
+                    "source": source_alias,
+                })
+
+    photometry.sort(key=lambda p: (float(p["time"]), p.get("band", "")))
+    return (str(oid) if oid else None), photometry
+
+
 def fetch_lasair_photometry(
     canonical_name: str,
     ra_deg: float,
@@ -341,7 +473,7 @@ def fetch_lasair_photometry(
     radius_arcsec: float = 5.0,
     use_cache: bool = True,
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
-    """Query Lasair ZTF cone + object lightcurve when ``LASAIR_API_TOKEN`` is set."""
+    """Query Lasair ZTF cone + object (candidates + forcedphot) when ``LASAIR_API_TOKEN`` is set."""
     LASAIR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", canonical_name)
     cache_path = LASAIR_CACHE_DIR / f"{safe}.json"
@@ -384,66 +516,93 @@ def fetch_lasair_photometry(
             logger.debug("Lasair API request failed for %s: %s", canonical_name, exc)
             return None, []
 
+    return parse_lasair_object_payload(payload, source_alias=source_alias)
+
+
+def parse_lasair_sherlock_payload(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Parse Lasair ``/api/sherlock/position/`` response into a clean context dict."""
     if not isinstance(payload, dict):
-        return None, []
+        return None
+    classes = payload.get("classifications") or {}
+    xmatches = payload.get("crossmatches") or []
+    top_class = None
+    description = None
+    if isinstance(classes, dict) and classes:
+        first_val = next(iter(classes.values()))
+        if isinstance(first_val, list) and first_val:
+            top_class = str(first_val[0]) if first_val[0] else None
+            if len(first_val) >= 2 and first_val[1]:
+                # Strip HTML tags from Sherlock summary prose cleanly
+                description = re.sub(r"<[^>]+>", "", str(first_val[1])).strip()
 
-    oid = payload.get("_lasair_objectId") or payload.get("objectId")
-    candidates = payload.get("candidates") or []
-    photometry: List[Dict[str, Any]] = []
-    fid_map = {1: "g", 2: "r", 3: "i"}
-    for c in candidates:
-        if not isinstance(c, dict):
-            continue
-        jd = c.get("jd")
-        fid = c.get("fid")
-        band = fid_map.get(int(fid)) if fid in (1, 2, 3, "1", "2", "3") else None
-        if jd is None or band is None:
-            continue
+    best = xmatches[0] if (isinstance(xmatches, list) and xmatches and isinstance(xmatches[0], dict)) else {}
+    if not top_class and not best:
+        return None
+
+    out: Dict[str, Any] = {
+        "classification": top_class or best.get("association_type"),
+        "description": description,
+        "catalogue_table": best.get("catalogue_table_name"),
+        "host": best.get("catalogue_object_id"),
+        "host_type": best.get("catalogue_object_type"),
+        "separation_arcsec": best.get("separationArcsec"),
+        "physical_separation_kpc": best.get("physical_separation_kpc"),
+        "direct_distance_mpc": best.get("direct_distance"),
+        "redshift_distance_mpc": best.get("distance"),
+        "z": best.get("z"),
+        "photo_z": best.get("photoZ"),
+        "photo_z_err": best.get("photoZErr"),
+        "major_axis_arcsec": best.get("major_axis_arcsec"),
+        "reliability": best.get("classificationReliability"),
+    }
+    return {k: v for k, v in out.items() if v is not None and v != ""}
+
+
+def fetch_lasair_sherlock(
+    canonical_name: str,
+    ra_deg: float,
+    dec_deg: float,
+    *,
+    use_cache: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Query Lasair all-sky Sherlock contextual host & direct-distance classifier.
+
+    Works on BOTH northern and southern hemispheres (independent of ZTF footprint)
+    whenever ``LASAIR_API_TOKEN`` is configured.
+    """
+    sh_dir = LASAIR_CACHE_DIR / "sherlock"
+    sh_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", canonical_name)
+    cache_path = sh_dir / f"{safe}.json"
+
+    payload: Optional[Dict[str, Any]] = None
+    if use_cache and cache_path.is_file():
         try:
-            mjd = float(jd) - 2400000.5
-        except (TypeError, ValueError):
-            continue
-        mag = c.get("magpsf")
-        emag = c.get("sigmapsf")
-        lim = c.get("diffmaglim")
-        if mag is not None:
-            try:
-                mv = float(mag)
-                entry: Dict[str, Any] = {
-                    "time": f"{mjd:.5f}",
-                    "u_time": "MJD",
-                    "band": band,
-                    "magnitude": f"{mv:.4f}",
-                    "system": "AB",
-                    "telescope": "P48",
-                    "instrument": "ZTF",
-                    "survey": "Lasair",
-                    "upperlimit": False,
-                    "source": source_alias,
-                }
-                if emag is not None:
-                    entry["e_magnitude"] = f"{float(emag):.4f}"
-                photometry.append(entry)
-            except (TypeError, ValueError):
-                continue
-        elif lim is not None:
-            try:
-                lv = float(lim)
-                photometry.append({
-                    "time": f"{mjd:.5f}",
-                    "u_time": "MJD",
-                    "band": band,
-                    "magnitude": f"{lv:.4f}",
-                    "system": "AB",
-                    "telescope": "P48",
-                    "instrument": "ZTF",
-                    "survey": "Lasair",
-                    "upperlimit": True,
-                    "kind": "non_detection",
-                    "source": source_alias,
-                })
-            except (TypeError, ValueError):
-                continue
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            payload = None
 
-    photometry.sort(key=lambda p: (float(p["time"]), p.get("band", "")))
-    return (str(oid) if oid else None), photometry
+    if payload is None:
+        token = get_lasair_api_token()
+        if not token:
+            return None
+        headers = {
+            "Authorization": f"Token {token}",
+            "User-Agent": "sne.space/2.0 (+https://sne.space)",
+            "Accept": "application/json",
+        }
+        try:
+            url = (
+                f"{LASAIR_API_BASE}/sherlock/position/"
+                f"?ra={ra_deg:.6f}&dec={dec_deg:.6f}&lite=true&format=json"
+            )
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(payload, dict):
+                cache_path.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception as exc:
+            logger.debug("Lasair Sherlock request failed for %s: %s", canonical_name, exc)
+            return None
+
+    return parse_lasair_sherlock_payload(payload)
