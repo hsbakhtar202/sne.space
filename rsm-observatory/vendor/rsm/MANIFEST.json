@@ -1,0 +1,147 @@
+{
+  "sourceRoot": "/Users/haseeb/Desktop/WorkingDev/RSM-views-updates",
+  "generatedAt": "2026-12-13T22:59:01.290Z",
+  "fileCount": 28,
+  "files": [
+    {
+      "relativePath": "all-in-one-dev/elementum/backend/sql/001_platform_tables.sql",
+      "sha256": "78651942d438db78fe479f7cf238a9809d13bcbbe97ee024405a3c9f2bf3987b",
+      "bytes": 2510
+    },
+    {
+      "relativePath": "all-in-one-dev/elementum/backend/sql/001_initial_schema.sql",
+      "sha256": "87ffc051fa79e93c5f1cce92dce81c8ac946524d98fcd0a74b8d5a2b183393c9",
+      "bytes": 11909
+    },
+    {
+      "relativePath": "all-in-one-dev/elementum/backend/sql/003_workflow_functions.sql",
+      "sha256": "38691baa23e70af0dbb1a2e6db14beb229cb0bca5abb9a10510f986522c88882",
+      "bytes": 6248
+    },
+    {
+      "relativePath": "all-in-one-dev/elementum/backend/sql/004_validation_functions.sql",
+      "sha256": "0b1a9dac2f5fe4a5e3d770a797cb51cec1f99bb95ff7fa44deca67fd2d2a52fa",
+      "bytes": 6545
+    },
+    {
+      "relativePath": "all-in-one-dev/elementum/backend/sql/005_dependency_functions.sql",
+      "sha256": "ec9ad12f2bc6e5cb6d482a92c079c20f96837a8b08ea9e0f20fa2759dc27602b",
+      "bytes": 7787
+    },
+    {
+      "relativePath": "all-in-one-dev/elementum/backend/sql/006_schema_fixes.sql",
+      "sha256": "158d0296393ac4ac7d1ed94414fecc3fe2f7a52eb6a39d573a303e9317d9f8f5",
+      "bytes": 1517
+    },
+    {
+      "relativePath": "all-in-one-dev/elementum/backend/sql/006_workflow_functions.sql",
+      "sha256": "0acb2e361060a675cd04470ba41aa69fffa1c00d3fddaba3e107bb4b65f6b5c7",
+      "bytes": 4450
+    },
+    {
+      "relativePath": "core/utils/cschemaKernel.js",
+      "sha256": "9a79923e3a4cf9794f41f8835bfa4844644d046140051b8ad9f1ccc9c80be0a2",
+      "bytes": 113352
+    },
+    {
+      "relativePath": "core/utils/schemaFieldMetadata.js",
+      "sha256": "574d79603581bc4741742d5a8df3014172ce494b937cbbb70038432c88198478",
+      "bytes": 74023
+    },
+    {
+      "relativePath": "business/services/ruleEngine/ruleEngineRuntimeCore.js",
+      "sha256": "23c7ccd87e53b2f270472fbd751d5a157841bd6e2b647f9dfd7e81ccafb1421c",
+      "bytes": 17313
+    },
+    {
+      "relativePath": "all-in-one-dev/multi/new-functionality/cschema-vertical-extension-prompt-builder.js",
+      "sha256": "9e039ef45c8ef8a4276392199db7600a86a12e3b0586dcec2d47c7d837d89bf8",
+      "bytes": 36943
+    },
+    {
+      "relativePath": "all-in-one-dev/multi/services/cschema-populator.js",
+      "sha256": "6f1b710d093167a2770e3ed8f6f820d625951d41aab71a8f6c324aa18f533902",
+      "bytes": 132722
+    },
+    {
+      "relativePath": "src-backend/services/server.js",
+      "sha256": "d5ea5d29337feddcf1ee66f348aa608b47b17c72c3b495f2e9363bbbed24374e",
+      "bytes": 7393
+    },
+    {
+      "relativePath": "src-backend/services/dbConnector.js",
+      "sha256": "3a37f8cfc17b9586bffab906435151030d9b35278272a4639daaa5193ab36814",
+      "bytes": 4402
+    },
+    {
+      "relativePath": "src-backend/services/api/elementumService.js",
+      "sha256": "fba824072602acb1645200aa82a4b79a248b4c7c398dd834f4d9d9658acaed76",
+      "bytes": 7324
+    },
+    {
+      "relativePath": "src-backend/services/api/instanceService.js",
+      "sha256": "a3a52eecaa30694f5ebc2a8685ccb9137b7f33409f1403280591f9825b6530ab",
+      "bytes": 156091
+    },
+    {
+      "relativePath": "src-backend/services/api/instanceValidation.js",
+      "sha256": "e0607ba7edd69e2aadd9eb979474ad6c8e8fb71cd5a5e4971541797e46979f84",
+      "bytes": 27454
+    },
+    {
+      "relativePath": "src-backend/services/api/propertyService.js",
+      "sha256": "731154615a6d4c7df071667af0386623e4b842daa0e04cfa26dd2820c879e962",
+      "bytes": 10672
+    },
+    {
+      "relativePath": "src-backend/services/api/dependencyService.js",
+      "sha256": "d08a99a8edb76c82637cf0db39076427b5bc9cd60ed4f53d52b12cfd40a017d8",
+      "bytes": 20005
+    },
+    {
+      "relativePath": "src-backend/services/api/sourceService.js",
+      "sha256": "626c2e329757680edb8dd88acd0b5ee9a9e767a275e0b02b26d90a914b45f437",
+      "bytes": 7945
+    },
+    {
+      "relativePath": "src-backend/services/api/validationService.js",
+      "sha256": "ddbef8d67c48a966da8951ed31df8d2b7724f7fb033c9dcdc968a3638882083e",
+      "bytes": 16075
+    },
+    {
+      "relativePath": "src-backend/services/api/accessGrantService.js",
+      "sha256": "23b13a67f8e6ca8636396bedb6cc7dd48e1b61649e5fa08bf951fb29b47cdd85",
+      "bytes": 8566
+    },
+    {
+      "relativePath": "src-backend/services/api/praxisService.js",
+      "sha256": "bda7928438285403c782c6cb0e061b0d2c0c48d7477d4fa12a86308a6fbcd336",
+      "bytes": 32499
+    },
+    {
+      "relativePath": "src-backend/services/api/cycloService.js",
+      "sha256": "6d14d51f4dbdf25ad97b8351bf1d1de9ccf0863ddcc7b54fdc46030a464ec6a4",
+      "bytes": 21156
+    },
+    {
+      "relativePath": "src-backend/services/api/predicateService.js",
+      "sha256": "0f2640aabe7ae301a14a7aee0fb1bca2c0b8bd9696fc5fda80963c525ef4cb5c",
+      "bytes": 15701
+    },
+    {
+      "relativePath": "src-backend/utils/transformers.js",
+      "sha256": "1b40d69e8cd931bf4da18e0e2a9c8efc9ed8be75f3e429e9e186956cc6658f27",
+      "bytes": 4698
+    },
+    {
+      "relativePath": "src-backend/utils/apiClient.js",
+      "sha256": "b9648b469fa581b7005d16cb5f79b05315fab51b4e26e6a705f9b2833be09599",
+      "bytes": 10043
+    },
+    {
+      "relativePath": "src-backend/utils/constants.js",
+      "sha256": "aab32d7460ce5afc0f95e21c2587d6e00dd16001845c004711556275ab5b2a70",
+      "bytes": 2760
+    }
+  ]
+}

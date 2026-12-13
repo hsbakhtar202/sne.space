@@ -67,7 +67,7 @@ e2e/artifacts/docker_build.log
 
 
 # Large Astronomical Data Repositories (12GB+ / 110,000 JSONs)
-vendor/
+/vendor/
 serve/www/astrocats/astrocats/supernovae/output/catalog.min.json
 serve/www/astrocats/astrocats/supernovae/output/catalog.json
 serve/www/astrocats/astrocats/supernovae/output/catalog.csv
