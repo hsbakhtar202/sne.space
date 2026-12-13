@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sne_observatory
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sne_observatory_dev}
+    volumes:
+      - sne_observatory_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d sne_observatory"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rsm-observatory:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8090:8090"
+    environment:
+      PORT: 8090
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: sne_observatory
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-sne_observatory_dev}
+      SNE_SPACE_BASE_URL: ${SNE_SPACE_BASE_URL:-https://sne.space}
+      LASAIR_API_TOKEN: ${LASAIR_API_TOKEN:-}
+
+volumes:
+  sne_observatory_pgdata:
