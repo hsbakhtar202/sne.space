@@ -184,3 +184,181 @@ def test_atlas_forced_photometry_raw_and_csv_mad_clipping(monkeypatch, tmp_path:
     assert len(photo_csv) == 1
     assert photo_csv[0]["band"] == "c"
     assert math.isclose(float(photo_csv[0]["magnitude"]), 23.9 - 2.5 * math.log10(144.5), abs_tol=1e-3)
+
+
+def test_tns_build_event_dict_all_sky_and_calibrated_spectra(monkeypatch) -> None:
+    from ingest import tns as tns_mod
+
+    # Stub out network-facing ALeRCE/Fink/host/dust/TNS-phot calls
+    monkeypatch.setattr(tns_mod, "find_ztf_object_by_coords", lambda ra, dec: None)
+    monkeypatch.setattr(tns_mod, "find_fink_ztf_object_by_coords", lambda ra, dec: None)
+    monkeypatch.setattr(tns_mod, "find_fink_lsst_object_by_coords", lambda ra, dec: None)
+    monkeypatch.setattr(tns_mod, "resolve_tns_via_fink", lambda name: None)
+    monkeypatch.setattr(tns_mod, "resolve_host_for_coords", lambda ra, dec: None)
+    monkeypatch.setattr(tns_mod, "fetch_irsa_dust", lambda ra, dec: None)
+
+    # Mock ASAS-SN V3 (exact V3 columnar schema)
+    disc_jd = 61041.0 + 2400000.5  # 2026-01-01
+    monkeypatch.setattr(
+        tns_mod,
+        "resolve_asassn_transient",
+        lambda name, aliases=None, ra_deg=None, dec_deg=None: {"transient_id": 99001},
+    )
+    monkeypatch.setattr(
+        tns_mod,
+        "get_asassn_transient_lightcurve",
+        lambda tid: {
+            "source": {"id": tid, "name": "ASASSN-26zz"},
+            "flux_unit": "mJy",
+            "columns": [
+                "jd", "bjd", "image", "camera", "band", "flux_mjy",
+                "native_total_flux_err_mjy", "native_quality", "good_image",
+                "field", "reference_id", "flux_err_mjy", "reference_index",
+            ],
+            "transient_meta": {
+                "discovery_name": "ASASSN-26zz",
+                "classification": "SN Ia",
+                "redshift": 0.015,
+                "discovery_jd": disc_jd,
+            },
+            "rows": [
+                [disc_jd + 1.0, disc_jd + 1.0, "img1", "bp", "g", 10.0, 0.2, 0, 1, "F1", "ref1", 0.2, 0],
+            ],
+        },
+    )
+
+    # Mock Gaia Science Alerts
+    monkeypatch.setattr(
+        tns_mod,
+        "get_gaia_alert_lightcurve",
+        lambda gid: "# Gaia26abc\n# Date(TCB),JD(TCB),averagemag\n2026-01-02 00:00:00,2461002.5,14.20\n",
+    )
+
+    # Mock ATLAS Forced Photometry
+    monkeypatch.setattr(
+        tns_mod,
+        "fetch_atlas_forced_photometry",
+        lambda name, ra_deg, dec_deg, mjd_min=None, mjd_max=None: "MJD,uJy,duJy,F,n\n61001.0,2000.0,20.0,o,4\n",
+    )
+
+    # Mock WISeREP (later epoch + ADS bibcode) and TNS (earlier epoch + duplicate of WISeREP epoch)
+    monkeypatch.setattr(tns_mod, "search_wiserep_spectra", lambda name, max_cache_age=3600: [{"id": "w1"}])
+
+    def _fake_wiserep_convert(rows, source_alias="1", max_spectra=50, source_resolver=None):
+        assert max_spectra >= 20
+        pub_alias = source_resolver("2026ApJ...999L..01A") if source_resolver else source_alias
+        return [{
+            "time": "61005.00000",
+            "u_time": "MJD",
+            "u_wavelengths": "Angstrom",
+            "u_fluxes": "erg/s/cm^2/Angstrom",
+            "telescope": "Magellan-Baade",
+            "instrument": "IMACS",
+            "data": [["4000.0", "1.20e-15"], ["5000.0", "1.40e-15"]],
+            "source": f"{source_alias},{pub_alias}",
+        }]
+
+    monkeypatch.setattr(tns_mod, "convert_wiserep_to_astrocats_spectra", _fake_wiserep_convert)
+    monkeypatch.setattr(tns_mod, "search_tns_spectra", lambda name, max_cache_age=3600: [{"id": "t1"}])
+    monkeypatch.setattr(
+        tns_mod,
+        "convert_tns_to_astrocats_spectra",
+        lambda rows, source_alias="1", max_spectra=50: [
+            # Earlier epoch -> should sort before 61005.0
+            {
+                "time": "61001.00000",
+                "u_time": "MJD",
+                "u_wavelengths": "Angstrom",
+                "u_fluxes": "Uncalibrated",
+                "telescope": "LCO-2m",
+                "instrument": "FLOYDS-S",
+                "data": [["4100.0", "10.0"], ["5100.0", "12.0"]],
+                "source": source_alias,
+            },
+            # Same epoch/instrument as WISeREP but uncalibrated -> WISeREP calibrated copy must win
+            {
+                "time": "61005.00000",
+                "u_time": "MJD",
+                "u_wavelengths": "Angstrom",
+                "u_fluxes": "Uncalibrated",
+                "telescope": "Magellan-Baade",
+                "instrument": "IMACS",
+                "data": [["4000.0", "1.0"], ["5000.0", "1.1"]],
+                "source": source_alias,
+            },
+        ],
+    )
+
+    row = {
+        "name_prefix": "SN",
+        "name": "2026zzz",
+        "ra": "168.0",
+        "declination": "-35.0",
+        "discoverydate": "2026-01-01 00:00:00",
+        "internal_names": "Gaia26abc",
+        "type": "SN Ia",
+    }
+    cname, wrapped = tns_mod.build_event_dict(
+        row,
+        enrich_alerce=True,
+        enrich_wiserep=True,
+        enrich_tns_spectra=True,
+        tns_photometry_result={"status": "empty", "detections": [], "upper_limits": []},
+    )
+
+    assert cname == "SN2026zzz"
+    event = wrapped[cname]
+    ingest_map = event["photometry_ingest"]
+    assert ingest_map["asassn"]["status"] == "ok"
+    assert ingest_map["gaia"]["status"] == "ok"
+    assert ingest_map["atlas"]["status"] == "ok"
+
+    bands = {p.get("band") for p in event["photometry"]}
+    assert {"g", "G", "o"}.issubset(bands)
+    # Peak mag derived from brightest point (ASAS-SN g ~12.2 or 13.5 depending on flux->mag)
+    assert event.get("maxappmag")
+
+    # Spectra sorted chronologically & calibrated WISeREP copy preserved over uncalibrated TNS duplicate
+    specs = event["spectra"]
+    assert len(specs) == 2
+    assert float(specs[0]["time"]) < float(specs[1]["time"])
+    assert specs[1]["u_fluxes"] == "erg/s/cm^2/Angstrom"
+
+    bibcodes = {s.get("bibcode") for s in event["sources"] if s.get("bibcode")}
+    assert "2017PASP..129j4502K" in bibcodes
+    assert "2021A&A...652A..76H" in bibcodes
+    assert "2018PASP..130f4505T" in bibcodes
+    assert "2026ApJ...999L..01A" in bibcodes
+
+
+def test_tns_build_event_dict_stub_mode_skips_network_sources(monkeypatch) -> None:
+    from ingest import tns as tns_mod
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("Should not invoke enrichment network helper in stub mode")
+
+    monkeypatch.setattr(tns_mod, "resolve_asassn_transient", _boom)
+    monkeypatch.setattr(tns_mod, "get_gaia_alert_lightcurve", _boom)
+    monkeypatch.setattr(tns_mod, "fetch_atlas_forced_photometry", _boom)
+
+    row = {
+        "name_prefix": "AT",
+        "name": "2026stub",
+        "ra": "10.0",
+        "declination": "-20.0",
+        "discoverydate": "2026-01-01 00:00:00",
+        "internal_names": "Gaia26stub",
+    }
+    cname, wrapped = tns_mod.build_event_dict(
+        row,
+        enrich_alerce=False,
+        enrich_wiserep=False,
+        enrich_tns_spectra=False,
+        tns_photometry_result={"status": "empty", "detections": [], "upper_limits": []},
+    )
+    assert cname == "AT2026stub"
+    event = wrapped[cname]
+    assert "asassn" not in event.get("photometry_ingest", {})
+    assert "gaia" not in event.get("photometry_ingest", {})
+    assert "atlas" not in event.get("photometry_ingest", {})
+

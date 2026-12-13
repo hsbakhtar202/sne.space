@@ -14,7 +14,18 @@ from ingest.alerce import (
     find_ztf_object_by_coords,
     get_alerce_lightcurve,
 )
+from ingest.asassn import (
+    convert_asassn_to_astrocats_photometry,
+    extract_asassn_metadata,
+    get_asassn_transient_lightcurve,
+    resolve_asassn_transient,
+)
 from ingest.astronomy import compute_cosmology, compute_peak_magnitudes, fetch_irsa_dust
+from ingest.atlas import (
+    fetch_atlas_forced_photometry,
+    get_atlas_api_token,
+    parse_atlas_forced_photometry,
+)
 from ingest.coordinates import deg_to_ra_dec, parse_float_safe, parse_iso_datetime
 from ingest.fink import (
     convert_fink_lsst_to_astrocats_photometry,
@@ -28,8 +39,15 @@ from ingest.fink import (
     get_fink_ztf_lightcurve,
     resolve_tns_via_fink,
 )
+from ingest.gaia_alerts import (
+    extract_gaia_alert_id,
+    find_gaia_alert_from_index,
+    get_gaia_alert_lightcurve,
+    parse_gaia_lightcurve_csv,
+)
 from ingest.host_resolver import resolve_host_for_coords
-from ingest.tns_spectra import convert_tns_to_astrocats_spectra, is_duplicate_spectrum, search_tns_spectra
+from ingest.spectra_utils import merge_spectrum_into_list
+from ingest.tns_spectra import convert_tns_to_astrocats_spectra, search_tns_spectra
 from ingest.tns_photometry import apply_tns_photometry_to_event, photometry_merge
 from ingest.wiserep import convert_wiserep_to_astrocats_spectra, search_wiserep_spectra
 
@@ -160,11 +178,17 @@ def build_event_dict(
     enrich_fink: Optional[bool] = None,
     enrich_host: Optional[bool] = None,
     enrich_dust: Optional[bool] = None,
+    enrich_asassn: Optional[bool] = None,
+    enrich_gaia: Optional[bool] = None,
+    enrich_atlas: Optional[bool] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Transform a TNS row into a full AstroCats JSON event dict."""
     use_fink = enrich_alerce if enrich_fink is None else bool(enrich_fink)
     use_host = enrich_alerce if enrich_host is None else bool(enrich_host)
     use_dust = enrich_alerce if enrich_dust is None else bool(enrich_dust)
+    use_asassn = enrich_alerce if enrich_asassn is None else bool(enrich_asassn)
+    use_gaia = enrich_alerce if enrich_gaia is None else bool(enrich_gaia)
+    use_atlas = enrich_alerce if enrich_atlas is None else bool(enrich_atlas)
     prefix = row.get("name_prefix", "SN").strip() or "SN"
     name = row.get("name", "").strip()
     canonical_name = f"{prefix}{name}"
@@ -475,6 +499,147 @@ def build_event_dict(
             logger.debug("Fink enrich failed in build_event_dict for %s: %s", canonical_name, exc)
             event.setdefault("photometry_ingest", {})["fink"] = {"status": "error", "error": str(exc)}
 
+    # Optional Enrichment: ASAS-SN Sky Patrol V3 (all-sky g/V difference-image photometry)
+    if use_asassn:
+        try:
+            asassn_cand = resolve_asassn_transient(
+                canonical_name,
+                aliases=alias_list,
+                ra_deg=ra_val,
+                dec_deg=dec_val,
+            )
+            if asassn_cand and asassn_cand.get("transient_id") is not None:
+                tid = int(asassn_cand["transient_id"])
+                asassn_lc = get_asassn_transient_lightcurve(tid)
+                if asassn_lc:
+                    asassn_alias = str(source_counter)
+                    sources.append({
+                        "name": "ASAS-SN Sky Patrol",
+                        "bibcode": "2017PASP..129j4502K",
+                        "reference": "Kochanek et al. (2017)",
+                        "url": f"https://asassn-v3.ifa.hawaii.edu/transients/{tid}",
+                        "secondary": True,
+                        "alias": asassn_alias,
+                    })
+                    source_counter += 1
+                    asassn_photo = convert_asassn_to_astrocats_photometry(
+                        asassn_lc,
+                        source_alias=asassn_alias,
+                        disc_mjd=disc_mjd,
+                    )
+                    before = len(photometry)
+                    photometry = photometry_merge(photometry, asassn_photo)
+                    asassn_added = max(0, len(photometry) - before)
+                    event["photometry"] = photometry
+                    ameta = extract_asassn_metadata(asassn_lc)
+                    if ameta.get("discovery_name") and ameta["discovery_name"] not in alias_list:
+                        alias_list.append(ameta["discovery_name"])
+                        event["alias"].append({"value": ameta["discovery_name"], "source": asassn_alias})
+                    if ameta.get("claimedtype") and not event.get("claimedtype"):
+                        event["claimedtype"] = [{"value": ameta["claimedtype"], "source": asassn_alias}]
+                    if ameta.get("redshift") and not event.get("redshift"):
+                        event["redshift"] = [{"value": ameta["redshift"], "source": asassn_alias}]
+                    event.setdefault("photometry_ingest", {})["asassn"] = {
+                        "status": "ok" if asassn_photo else "empty",
+                        "transient_id": tid,
+                        "n_added": asassn_added,
+                        "n_points": len(asassn_photo),
+                    }
+                else:
+                    event.setdefault("photometry_ingest", {})["asassn"] = {"status": "empty", "transient_id": tid}
+            else:
+                event.setdefault("photometry_ingest", {})["asassn"] = {"status": "empty"}
+        except Exception as exc:
+            logger.debug("ASAS-SN V3 enrich failed in build_event_dict for %s: %s", canonical_name, exc)
+            event.setdefault("photometry_ingest", {})["asassn"] = {"status": "error", "error": str(exc)}
+
+    # Optional Enrichment: ESA Gaia Photometric Science Alerts (all-sky G-band)
+    if use_gaia:
+        try:
+            gaia_id = extract_gaia_alert_id(alias_list)
+            if not gaia_id:
+                allow_idx_dl = os.environ.get("SNE_GAIA_INDEX_DOWNLOAD", "0") == "1"
+                gaia_id = find_gaia_alert_from_index(
+                    canonical_name,
+                    ra_deg=ra_val,
+                    dec_deg=dec_val,
+                    allow_download=allow_idx_dl,
+                )
+                if gaia_id and gaia_id not in alias_list:
+                    alias_list.append(gaia_id)
+                    event["alias"].append({"value": gaia_id, "source": tns_source_alias})
+            if gaia_id:
+                gaia_csv = get_gaia_alert_lightcurve(gaia_id)
+                if gaia_csv:
+                    gaia_alias = str(source_counter)
+                    sources.append({
+                        "name": "Gaia Photometric Science Alerts",
+                        "bibcode": "2021A&A...652A..76H",
+                        "reference": "Hodgkin et al. (2021)",
+                        "url": f"https://gsaweb.ast.cam.ac.uk/alerts/alert/{gaia_id}/",
+                        "secondary": True,
+                        "alias": gaia_alias,
+                    })
+                    source_counter += 1
+                    gaia_photo = parse_gaia_lightcurve_csv(gaia_csv, source_alias=gaia_alias, gaia_id=gaia_id)
+                    before = len(photometry)
+                    photometry = photometry_merge(photometry, gaia_photo)
+                    event["photometry"] = photometry
+                    event.setdefault("photometry_ingest", {})["gaia"] = {
+                        "status": "ok" if gaia_photo else "empty",
+                        "gaia_id": gaia_id,
+                        "n_added": max(0, len(photometry) - before),
+                        "n_points": len(gaia_photo),
+                    }
+                else:
+                    event.setdefault("photometry_ingest", {})["gaia"] = {"status": "empty", "gaia_id": gaia_id}
+            else:
+                event.setdefault("photometry_ingest", {})["gaia"] = {"status": "empty"}
+        except Exception as exc:
+            logger.debug("Gaia Alerts enrich failed in build_event_dict for %s: %s", canonical_name, exc)
+            event.setdefault("photometry_ingest", {})["gaia"] = {"status": "error", "error": str(exc)}
+
+    # Optional Enrichment: ATLAS Forced Photometry (all-sky c/o when token or cache exists)
+    if use_atlas:
+        try:
+            if ra_val is not None and dec_val is not None:
+                atlas_txt = fetch_atlas_forced_photometry(
+                    canonical_name,
+                    ra_deg=ra_val,
+                    dec_deg=dec_val,
+                    mjd_min=(disc_mjd - 30.0) if disc_mjd is not None else None,
+                    mjd_max=(disc_mjd + 365.0) if disc_mjd is not None else None,
+                )
+                if atlas_txt:
+                    atlas_alias = str(source_counter)
+                    sources.append({
+                        "name": "ATLAS Forced Photometry",
+                        "bibcode": "2018PASP..130f4505T",
+                        "reference": "Tonry et al. (2018)",
+                        "url": "https://fallingstar-data.com/forcedphot/",
+                        "secondary": True,
+                        "alias": atlas_alias,
+                    })
+                    source_counter += 1
+                    atlas_photo = parse_atlas_forced_photometry(atlas_txt, source_alias=atlas_alias)
+                    before = len(photometry)
+                    photometry = photometry_merge(photometry, atlas_photo)
+                    event["photometry"] = photometry
+                    event.setdefault("photometry_ingest", {})["atlas"] = {
+                        "status": "ok" if atlas_photo else "empty",
+                        "n_added": max(0, len(photometry) - before),
+                        "n_points": len(atlas_photo),
+                    }
+                else:
+                    event.setdefault("photometry_ingest", {})["atlas"] = {
+                        "status": "empty" if get_atlas_api_token() else "unconfigured",
+                    }
+            else:
+                event.setdefault("photometry_ingest", {})["atlas"] = {"status": "empty"}
+        except Exception as exc:
+            logger.debug("ATLAS enrich failed in build_event_dict for %s: %s", canonical_name, exc)
+            event.setdefault("photometry_ingest", {})["atlas"] = {"status": "error", "error": str(exc)}
+
     # TNS object photometry (detections + upper limits). Always attempted so an
     # ALeRCE miss cannot erase real TNS observations for fresh ZTF alerts.
     apply_tns_photometry_to_event(
@@ -598,18 +763,12 @@ def build_event_dict(
             "source": disc_source_alias,
         }]
 
-    # Spectra Enrichment: Direct TNS Public Spectra and/or WISeREP
+    # Spectra Enrichment: WISeREP first (calibrated + bibcode provenance), then TNS
     all_spectra: List[Dict[str, Any]] = []
-
-    if enrich_tns_spectra:
-        tns_spec_rows = search_tns_spectra(name, max_cache_age=3600)
-        if tns_spec_rows:
-            tns_spectra = convert_tns_to_astrocats_spectra(
-                tns_spec_rows, source_alias=tns_source_alias, max_spectra=5
-            )
-            for s in tns_spectra:
-                if not is_duplicate_spectrum(s, all_spectra):
-                    all_spectra.append(s)
+    try:
+        max_spec = int(os.environ.get("SNE_MAX_SPECTRA_PER_SOURCE", "50"))
+    except ValueError:
+        max_spec = 50
 
     if enrich_wiserep:
         wiserep_rows = search_wiserep_spectra(name, max_cache_age=3600)
@@ -624,14 +783,55 @@ def build_event_dict(
                 "alias": wiserep_source_alias,
             })
             source_counter += 1
+
+            pub_bib_aliases: Dict[str, str] = {}
+
+            def _resolve_bib(bib: str) -> str:
+                nonlocal source_counter
+                if bib in pub_bib_aliases:
+                    return pub_bib_aliases[bib]
+                for existing_s in sources:
+                    if existing_s.get("bibcode") == bib and existing_s.get("alias"):
+                        pub_bib_aliases[bib] = str(existing_s["alias"])
+                        return pub_bib_aliases[bib]
+                a = str(source_counter)
+                sources.append({
+                    "name": bib,
+                    "bibcode": bib,
+                    "url": f"https://ui.adsabs.harvard.edu/abs/{bib}",
+                    "alias": a,
+                })
+                source_counter += 1
+                pub_bib_aliases[bib] = a
+                return a
+
             wiserep_specs = convert_wiserep_to_astrocats_spectra(
-                wiserep_rows, source_alias=wiserep_source_alias, max_spectra=5
+                wiserep_rows,
+                source_alias=wiserep_source_alias,
+                max_spectra=max_spec,
+                source_resolver=_resolve_bib,
             )
             for s in wiserep_specs:
-                if not is_duplicate_spectrum(s, all_spectra):
-                    all_spectra.append(s)
+                merge_spectrum_into_list(s, all_spectra)
+
+    if enrich_tns_spectra:
+        tns_spec_rows = search_tns_spectra(name, max_cache_age=3600)
+        if tns_spec_rows:
+            tns_spectra = convert_tns_to_astrocats_spectra(
+                tns_spec_rows, source_alias=tns_source_alias, max_spectra=max_spec
+            )
+            for s in tns_spectra:
+                merge_spectrum_into_list(s, all_spectra)
 
     if all_spectra:
+        def _spec_sort_key(sp: Dict[str, Any]) -> Tuple[int, float]:
+            try:
+                return (0, float(sp.get("time", "")))
+            except (ValueError, TypeError):
+                return (1, 0.0)
+
+        if len(all_spectra) > 1:
+            all_spectra.sort(key=_spec_sort_key)
         event["spectra"] = all_spectra
 
     return canonical_name, {canonical_name: event}
