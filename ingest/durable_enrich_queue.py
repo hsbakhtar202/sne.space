@@ -190,10 +190,10 @@ class DurableEnrichmentQueue:
                      self.max_attempts, int(priority), now, now),
                 )
             self.enqueued += 1
-            self._wake.notify()
+            self._wake.notify_all()
             return True
 
-    def _claim(self) -> Optional[tuple[str, bool, bool]]:
+    def _claim(self, *, priority_only: bool = False) -> Optional[tuple[str, bool, bool]]:
         """Lease the next due job. Restart recovery: expired leases are reclaimable."""
         now = time.time()
         with self._lock:
@@ -226,19 +226,24 @@ class DurableEnrichmentQueue:
                 ).fetchone()
 
             aged_row = _next(1)
-            fresh_row = _next(0)
-            row = None
-            if aged_row is not None and fresh_row is not None:
-                want_aged = (self._since_aged + 1) * self.aged_share >= 1.0
-                row = aged_row if want_aged else fresh_row
-            elif aged_row is not None:
+            if priority_only:
                 row = aged_row
+                is_aged = True
             else:
-                row = fresh_row
+                fresh_row = _next(0)
+                row = None
+                if aged_row is not None and fresh_row is not None:
+                    want_aged = (self._since_aged + 1) * self.aged_share >= 1.0
+                    row = aged_row if want_aged else fresh_row
+                elif aged_row is not None:
+                    row = aged_row
+                else:
+                    row = fresh_row
+                is_aged = aged_row is not None and row is not None and row[0] == aged_row[0]
             if row is None:
                 return None
-            is_aged = aged_row is not None and row[0] == aged_row[0]
-            self._since_aged = 0 if is_aged else self._since_aged + 1
+            if not priority_only:
+                self._since_aged = 0 if is_aged else self._since_aged + 1
             self._exec_tls.priority = bool(is_aged)
             name, lc, sp = row[0], bool(row[1]), bool(row[2])
             with self._conn:
@@ -350,6 +355,14 @@ class DurableEnrichmentQueue:
         self._stop = False
         for i in range(max(1, workers)):
             threading.Thread(target=self._worker, name=f"durable-enrich-{i}", daemon=True).start()
+        # Dedicated priority lane so explicit user ?enrich=1 / /api/{event}/enrich
+        # requests execute immediately even while background workers are busy.
+        threading.Thread(
+            target=self._worker,
+            kwargs={"priority_only": True},
+            name="durable-enrich-priority",
+            daemon=True,
+        ).start()
 
     def stop(self) -> None:
         """Signal workers to exit and close the store (clean teardown)."""
@@ -361,12 +374,12 @@ class DurableEnrichmentQueue:
         except Exception:
             pass
 
-    def _worker(self) -> None:
+    def _worker(self, *, priority_only: bool = False) -> None:
         while True:
             if self._stop:
                 return
             try:
-                job = self._claim()
+                job = self._claim(priority_only=priority_only)
             except (sqlite3.ProgrammingError, sqlite3.OperationalError):
                 return  # store closed during teardown
             if job is None:
