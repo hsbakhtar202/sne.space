@@ -5426,6 +5426,27 @@ class Handler(SimpleHTTPRequestHandler):
 
                     except Exception:
                         pass
+                else:
+                    # Event exists in the catalog index/summary but has no individual JSON
+                    # file on disk yet (e.g. historical AT/ASASSN records). Serve a valid
+                    # stub/empty quantity with 200 OK and queue background enrichment
+                    # instead of emitting 5,000+ broken 404 links for crawlers & users.
+                    cat_meta = _get_catalog_entry(raw_event)
+                    resolved_ev, _ = _resolve_event(raw_event)
+                    ev_canon = (cat_meta.get("name") if isinstance(cat_meta, dict) else None) or resolved_ev
+                    if ev_canon:
+                        raw_q = cat_meta.get(quantity, []) if isinstance(cat_meta, dict) else []
+                        if not isinstance(raw_q, list):
+                            raw_q = [raw_q] if raw_q not in (None, "") else []
+                        if selected_cols and raw_q and isinstance(raw_q[0], dict):
+                            raw_q = [{k: row[k] for k in selected_cols if k in row} for row in raw_q]
+                        if quantity in ("photometry", "spectra"):
+                            _request_passive_enrichment(
+                                ev_canon,
+                                need_lightcurve=(quantity == "photometry"),
+                                need_spectra=(quantity == "spectra"),
+                            )
+                        combined_resp[ev_canon] = {quantity: raw_q}
 
             if combined_resp:
                 # Spectra data CSV
@@ -5630,11 +5651,13 @@ class Handler(SimpleHTTPRequestHandler):
                 self._send(200, "text/html; charset=utf-8", data)
                 return
 
-        # 7. Direct /{name} fallback resolver
-        if "/" not in rel and rel:
-            res, ent = _resolve_event(rel)
+        # 7. Direct /{name} or /{name}/ fallback resolver
+        rel_clean = rel.rstrip("/")
+        if "/" not in rel_clean and rel_clean:
+            res, ent = _resolve_event(rel_clean)
             if res:
-                self._redirect(302, f"/sne/{rel}" + (f"?{parsed.query}" if parsed.query else ""))
+                dest = f"/sne/{urllib.parse.quote(res, safe='')}/" + (f"?{parsed.query}" if parsed.query else "")
+                self._redirect(301, dest)
                 return
 
         static = (WWW / rel).resolve()
