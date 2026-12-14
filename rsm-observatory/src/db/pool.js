@@ -1,6 +1,16 @@
 import pg from 'pg';
 
-const { Pool } = pg;
+const { Pool, types } = pg;
+
+// Mirror canonical L1 dbConnector.js: guarantee PostgreSQL TIMESTAMP WITHOUT TIME ZONE
+// (OID 1114) is ALWAYS parsed as UTC regardless of host OS timezone.
+types.setTypeParser(1114, (val) => {
+  if (val === null || val === undefined) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const iso = s.includes('T') ? s : s.replace(' ', 'T');
+  return /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(iso) ? new Date(iso) : new Date(`${iso}Z`);
+});
 
 export function parseDbConfig(env = process.env) {
   if (env.DATABASE_URL) {

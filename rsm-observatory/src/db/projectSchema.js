@@ -68,7 +68,7 @@ export async function createObservatoryProjectSchema(adminPool, { slug = 'sne_ob
         elementum_id UUID NOT NULL REFERENCES elementum(id) ON DELETE CASCADE,
         key VARCHAR(255) NOT NULL,
         value_type VARCHAR(20) NOT NULL CHECK (value_type IN ('STRING', 'INTEGER', 'FLOAT', 'BOOLEAN', 'DATE', 'ARRAY')),
-        sub_type VARCHAR(20) CHECK (sub_type IN ('STRING', 'INTEGER', 'FLOAT', 'BOOLEAN', 'DATE', NULL)),
+        sub_type VARCHAR(32) CHECK (sub_type IN ('STRING', 'INTEGER', 'FLOAT', 'BOOLEAN', 'DATE', 'CALENDAR_DATE', 'LOCAL_DATETIME', 'ZONED_DATETIME', 'UTC_INSTANT', NULL)),
         validation_rules JSONB,
         required BOOLEAN NOT NULL DEFAULT FALSE,
         UNIQUE (elementum_id, key)

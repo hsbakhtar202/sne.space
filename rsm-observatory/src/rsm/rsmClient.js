@@ -53,9 +53,40 @@ export class RsmClient {
       case 'BOOLEAN':
         vb = Boolean(value);
         break;
-      case 'DATE':
-        vd = value instanceof Date ? value : new Date(value);
+      case 'DATE': {
+        const sub = String(propDef.sub_type || '').trim().toUpperCase();
+        if (value instanceof Date) {
+          if (Number.isNaN(value.getTime())) throw new Error(`Invalid DATE for ${propDef.key}`);
+          const iso = value.toISOString();
+          if (sub === 'CALENDAR_DATE') {
+            const dOnly = iso.slice(0, 10);
+            vd = `${dOnly}T00:00:00.000Z`;
+            vs = dOnly;
+            vj = { temporal_kind: 'CALENDAR_DATE', date: dOnly };
+          } else {
+            vd = iso;
+            vj = { temporal_kind: 'UTC_INSTANT', utc: iso };
+          }
+        } else {
+          const s = String(value).trim();
+          if (/^\d{4}-\d{2}-\d{2}$/.test(s) || (sub === 'CALENDAR_DATE' && /^\d{4}-\d{2}-\d{2}/.test(s))) {
+            const dOnly = s.slice(0, 10);
+            const chk = new Date(`${dOnly}T00:00:00.000Z`);
+            if (Number.isNaN(chk.getTime()) || chk.toISOString().slice(0, 10) !== dOnly) {
+              throw new Error(`Invalid CALENDAR_DATE value "${s}" for ${propDef.key}`);
+            }
+            vd = `${dOnly}T00:00:00.000Z`;
+            vs = dOnly;
+            vj = { temporal_kind: 'CALENDAR_DATE', date: dOnly };
+          } else {
+            const parsed = new Date(s);
+            if (Number.isNaN(parsed.getTime())) throw new Error(`Invalid DATE value "${s}" for ${propDef.key}`);
+            vd = parsed.toISOString();
+            vj = { temporal_kind: 'UTC_INSTANT', utc: vd };
+          }
+        }
         break;
+      }
       case 'ARRAY':
         vj = Array.isArray(value) ? value : [value];
         break;
@@ -189,7 +220,7 @@ export class RsmClient {
       if (r.value_type === 'INTEGER') out[r.key] = r.value_int;
       else if (r.value_type === 'FLOAT') out[r.key] = r.value_float;
       else if (r.value_type === 'BOOLEAN') out[r.key] = r.value_bool;
-      else if (r.value_type === 'DATE') out[r.key] = r.value_date;
+      else if (r.value_type === 'DATE') out[r.key] = r.value_string ?? r.value_date;
       else if (r.value_type === 'ARRAY') out[r.key] = r.value_json;
       else out[r.key] = r.value_string;
     }

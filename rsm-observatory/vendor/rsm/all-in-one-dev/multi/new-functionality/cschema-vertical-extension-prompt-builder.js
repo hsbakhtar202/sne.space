@@ -364,6 +364,10 @@ CRITICAL M-SYSTEM VERTICAL EXTENSION RULES:
 
     const elemCodeRemap = new Map();
     const propCodeRemap = new Map();
+    // Elementum-scoped property symbol table (`${elemCode}.${requestedCode} -> finalCode`)
+    // prevents property code collisions (e.g. two Elementums both using `p002`/`p003`)
+    // from silently clobbering earlier Elementums' validation/praxis/cyclo references!
+    const elemScopedPropCodeRemap = new Map();
     const newElemDictLines = [];
     const newPropDictLines = [];
     const newElemBlocks = [];
@@ -400,6 +404,9 @@ CRITICAL M-SYSTEM VERTICAL EXTENSION RULES:
         propCodeRemap.set(propName, existingExact.code);
         if (ownerElemCode) {
           baseInfo.elemPropCodeByElemAndName.set(`${ownerElemCode}.${propName}`, existingExact.code);
+          if (requestedCode) {
+            elemScopedPropCodeRemap.set(`${ownerElemCode}.${requestedCode}`, existingExact.code);
+          }
         }
         return { code: existingExact.code, name: propName, usageSig: existingExact.signature };
       }
@@ -424,6 +431,9 @@ CRITICAL M-SYSTEM VERTICAL EXTENSION RULES:
       baseInfo.nonKernelPropCodeByNameAndSuffix.set(`${propName}::${desiredSuffix}`, meta);
       if (ownerElemCode) {
         baseInfo.elemPropCodeByElemAndName.set(`${ownerElemCode}.${propName}`, finalCode);
+        if (requestedCode) {
+          elemScopedPropCodeRemap.set(`${ownerElemCode}.${requestedCode}`, finalCode);
+        }
       }
       return { code: finalCode, name: propName, usageSig: dictSig };
     };
@@ -613,6 +623,8 @@ CRITICAL M-SYSTEM VERTICAL EXTENSION RULES:
       if (!s) return "";
       if (elemCode) {
         const resolvedE = resolveElemRef(elemCode) || elemCode;
+        const elemScopedCode = elemScopedPropCodeRemap.get(`${resolvedE}.${s}`);
+        if (elemScopedCode) return elemScopedCode;
         const elemScoped = baseInfo.elemPropCodeByElemAndName.get(`${resolvedE}.${s}`);
         if (elemScoped) return elemScoped;
       }

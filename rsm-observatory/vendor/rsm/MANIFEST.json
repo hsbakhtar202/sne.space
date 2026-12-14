@@ -1,6 +1,6 @@
 {
   "sourceRoot": "/Users/haseeb/Desktop/WorkingDev/RSM-views-updates",
-  "generatedAt": "2026-12-13T22:59:01.290Z",
+  "generatedAt": "2026-12-14T03:01:40.702Z",
   "fileCount": 28,
   "files": [
     {
@@ -55,8 +55,8 @@
     },
     {
       "relativePath": "all-in-one-dev/multi/new-functionality/cschema-vertical-extension-prompt-builder.js",
-      "sha256": "9e039ef45c8ef8a4276392199db7600a86a12e3b0586dcec2d47c7d837d89bf8",
-      "bytes": 36943
+      "sha256": "3bf12a547418a0c29b88870f5cf702c88d8047355b3250fdb52bc83792e86cde",
+      "bytes": 37657
     },
     {
       "relativePath": "all-in-one-dev/multi/services/cschema-populator.js",
@@ -70,8 +70,8 @@
     },
     {
       "relativePath": "src-backend/services/dbConnector.js",
-      "sha256": "3a37f8cfc17b9586bffab906435151030d9b35278272a4639daaa5193ab36814",
-      "bytes": 4402
+      "sha256": "63f87e1735e0b432c0c6cf1fd2c7dcfb3fbaaecf53c000e038ec755aa8cf4d61",
+      "bytes": 4883
     },
     {
       "relativePath": "src-backend/services/api/elementumService.js",
@@ -80,8 +80,8 @@
     },
     {
       "relativePath": "src-backend/services/api/instanceService.js",
-      "sha256": "a3a52eecaa30694f5ebc2a8685ccb9137b7f33409f1403280591f9825b6530ab",
-      "bytes": 156091
+      "sha256": "edb7d4b2b61dfc03a69bb0705f15cd34c71ab4704d55b1891a4510ad905c89fe",
+      "bytes": 163808
     },
     {
       "relativePath": "src-backend/services/api/instanceValidation.js",

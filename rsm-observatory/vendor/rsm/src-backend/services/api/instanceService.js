@@ -434,7 +434,129 @@ const isEmptyConditionVal = (val) =>
   val === null ||
   (typeof val === "string" && val.trim() === "");
 
-const coerceDbPropertyValue = (valueType, valueField, rawVal) => {
+const buildDateStorageColumns = (rawVal, subType = null) => {
+  if (rawVal === undefined || rawVal === null) {
+    return { valueDate: null, valueString: null, valueJson: null };
+  }
+  const normalizedSubType = String(subType || "").trim().toUpperCase();
+  if (rawVal instanceof Date) {
+    if (Number.isNaN(rawVal.getTime())) {
+      const err = new Error("Invalid DATE value: Invalid Date object");
+      err.statusCode = 400;
+      throw err;
+    }
+    const iso = rawVal.toISOString();
+    if (normalizedSubType === "CALENDAR_DATE") {
+      const dateOnly = iso.slice(0, 10);
+      return {
+        valueDate: `${dateOnly}T00:00:00.000Z`,
+        valueString: dateOnly,
+        valueJson: { temporal_kind: "CALENDAR_DATE", date: dateOnly },
+      };
+    }
+    return {
+      valueDate: iso,
+      valueString: null,
+      valueJson: { temporal_kind: "UTC_INSTANT", utc: iso },
+    };
+  }
+  const s = String(rawVal).trim();
+  if (!s) {
+    return { valueDate: null, valueString: null, valueJson: null };
+  }
+  // 1. Civil Calendar Date: YYYY-MM-DD (never coerced into an offset-shifted UTC instant)
+  if (
+    /^\d{4}-\d{2}-\d{2}$/.test(s) ||
+    (normalizedSubType === "CALENDAR_DATE" && /^\d{4}-\d{2}-\d{2}/.test(s))
+  ) {
+    const dateOnly = s.slice(0, 10);
+    const checkDate = new Date(`${dateOnly}T00:00:00.000Z`);
+    if (Number.isNaN(checkDate.getTime()) || checkDate.toISOString().slice(0, 10) !== dateOnly) {
+      const err = new Error(`Invalid CALENDAR_DATE value: "${s}"`);
+      err.statusCode = 400;
+      throw err;
+    }
+    return {
+      valueDate: `${dateOnly}T00:00:00.000Z`,
+      valueString: dateOnly,
+      valueJson: { temporal_kind: "CALENDAR_DATE", date: dateOnly },
+    };
+  }
+  // 2. Datetime with optional explicit offset (UTC instant, zoned datetime, or unanchored local datetime)
+  const mDt = s.match(
+    /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})?$/i,
+  );
+  if (mDt) {
+    const datePart = mDt[1];
+    const timePart = mDt[2].length === 5 ? `${mDt[2]}:00` : mDt[2];
+    const rawTz = mDt[3] ? mDt[3].toUpperCase() : "";
+    const normalizedTz =
+      rawTz && rawTz !== "Z" && /^[+-]\d{4}$/.test(rawTz)
+        ? `${rawTz.slice(0, 3)}:${rawTz.slice(3)}`
+        : rawTz;
+
+    if (normalizedSubType === "LOCAL_DATETIME" && !normalizedTz) {
+      const localIso = `${datePart}T${timePart}`;
+      const wallParsed = new Date(`${localIso}Z`);
+      if (!Number.isNaN(wallParsed.getTime())) {
+        return {
+          valueDate: wallParsed.toISOString(),
+          valueString: localIso,
+          valueJson: { temporal_kind: "LOCAL_DATETIME", local: localIso },
+        };
+      }
+    }
+
+    const parseTz = normalizedTz || "Z";
+    const parsed = new Date(`${datePart}T${timePart}${parseTz}`);
+    if (!Number.isNaN(parsed.getTime())) {
+      const utcIso = parsed.toISOString();
+      const hasNonZeroOffset =
+        Boolean(normalizedTz) &&
+        normalizedTz !== "Z" &&
+        normalizedTz !== "+00:00" &&
+        normalizedTz !== "-00:00";
+      if (
+        hasNonZeroOffset &&
+        (normalizedSubType === "ZONED_DATETIME" || normalizedSubType === "LOCAL_DATETIME")
+      ) {
+        const zonedIso = `${datePart}T${timePart}${normalizedTz}`;
+        return {
+          valueDate: utcIso,
+          valueString: zonedIso,
+          valueJson: {
+            temporal_kind: "ZONED_DATETIME",
+            utc: utcIso,
+            raw: zonedIso,
+            offset: normalizedTz,
+          },
+        };
+      }
+      if (hasNonZeroOffset) {
+        return {
+          valueDate: utcIso,
+          valueString: null,
+          valueJson: {
+            temporal_kind: "UTC_INSTANT",
+            utc: utcIso,
+            original_raw: `${datePart}T${timePart}${normalizedTz}`,
+            original_offset: normalizedTz,
+          },
+        };
+      }
+      return {
+        valueDate: utcIso,
+        valueString: null,
+        valueJson: { temporal_kind: "UTC_INSTANT", utc: utcIso },
+      };
+    }
+  }
+  const err = new Error(`Invalid DATE value: "${s}"`);
+  err.statusCode = 400;
+  throw err;
+};
+
+const coerceDbPropertyValue = (valueType, valueField, rawVal, subType = null) => {
   if (rawVal === undefined || rawVal === null) return null;
   if (valueField === "value_json") {
     return JSON.stringify(rawVal);
@@ -472,8 +594,7 @@ const coerceDbPropertyValue = (valueType, valueField, rawVal) => {
     return Boolean(rawVal);
   }
   if (valueField === "value_date") {
-    const s = String(rawVal).trim();
-    return s ? s : null;
+    return buildDateStorageColumns(rawVal, subType).valueDate;
   }
   if (valueField === "value_string") {
     return typeof rawVal === "object" ? JSON.stringify(rawVal) : String(rawVal);
@@ -2407,62 +2528,88 @@ export const createInstanceData = async (instanceData, options = {}) => {
       console.log("DEBUG: Processing properties:", instanceData.properties);
 
       for (const prop of instanceData.properties) {
-        try {
-          if (!prop.property_id) {
-            console.error("DEBUG: Missing property_id in property data:", prop);
-            continue;
-          }
-
-          // 获取属性类型
-          const propertyQuery = `
-            SELECT key, value_type, required 
-            FROM property 
-            WHERE id = $1
-          `;
-
-          const propertyResult = await client.query(propertyQuery, [
-            prop.property_id,
-          ]);
-
-          if (propertyResult.rows.length === 0) {
-            console.error(
-              `DEBUG: Property with id ${prop.property_id} not found`,
-            );
-            continue;
-          }
-
-          const property = propertyResult.rows[0];
-          console.log(
-            `DEBUG: Found property ${property.key} with type ${property.value_type}`,
+        if (!prop || !prop.property_id) {
+          const err = new Error(
+            `Missing property_id in createInstanceData property payload: ${JSON.stringify(prop)}`,
           );
+          err.statusCode = 400;
+          throw err;
+        }
 
-          // 确定要设置的字段名称
-          const valueField = getPropertyFieldName(property.value_type);
-          console.log(
-            `DEBUG: Using field ${valueField} for value:`,
-            prop.value,
+        // 获取属性类型 (atomic: unknown or cross-elementum property_id MUST abort transaction)
+        const propertyQuery = `
+          SELECT key, value_type, sub_type, required, elementum_id
+          FROM property
+          WHERE id = $1
+        `;
+
+        const propertyResult = await client.query(propertyQuery, [
+          prop.property_id,
+        ]);
+
+        if (propertyResult.rows.length === 0) {
+          const err = new Error(
+            `Property with id ${prop.property_id} not found (transaction rolled back)`,
           );
+          err.statusCode = 400;
+          throw err;
+        }
 
-          // 根据类型处理值
-          let processedValue = prop.value;
-          if (
-            property.value_type === "ARRAY" &&
-            typeof prop.value === "string"
-          ) {
-            try {
-              processedValue = JSON.parse(prop.value);
-            } catch (e) {
-              console.error(`DEBUG: Error parsing array value: ${e.message}`);
-              processedValue = [prop.value];
-            }
+        const property = propertyResult.rows[0];
+        if (
+          instanceData.elementum_id &&
+          String(property.elementum_id) !== String(instanceData.elementum_id)
+        ) {
+          const err = new Error(
+            `Property ${prop.property_id} (${property.key}) does not belong to elementum ${instanceData.elementum_id}`,
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const valueField = getPropertyFieldName(property.value_type);
+        let processedValue = prop.value;
+        if (
+          property.value_type === "ARRAY" &&
+          typeof prop.value === "string"
+        ) {
+          try {
+            processedValue = JSON.parse(prop.value);
+          } catch (e) {
+            console.error(`DEBUG: Error parsing array value: ${e.message}`);
+            processedValue = [prop.value];
           }
+        }
+
+        if (valueField === "value_date") {
+          const dateCols = buildDateStorageColumns(processedValue, property.sub_type);
+          await client.query(
+            `
+              INSERT INTO property_instance (
+                instance_id,
+                property_id,
+                value_date,
+                value_string,
+                value_json
+              ) VALUES (
+                $1, $2, $3, $4, $5
+              )
+            `,
+            [
+              instance.id,
+              prop.property_id,
+              dateCols.valueDate,
+              dateCols.valueString,
+              dateCols.valueJson ? JSON.stringify(dateCols.valueJson) : null,
+            ],
+          );
+        } else {
           const dbParamValue = coerceDbPropertyValue(
             property.value_type,
             valueField,
             processedValue,
+            property.sub_type,
           );
-
-          // 插入属性值
           const insertPropertyQuery = `
             INSERT INTO property_instance (
               instance_id,
@@ -2472,27 +2619,20 @@ export const createInstanceData = async (instanceData, options = {}) => {
               $1, $2, $3
             )
           `;
-
           await client.query(insertPropertyQuery, [
             instance.id,
             prop.property_id,
             dbParamValue,
           ]);
-
-          console.log(`DEBUG: Inserted property value for ${property.key}`);
-        } catch (propError) {
-          console.error(
-            `DEBUG: Error inserting property ${prop.property_id}:`,
-            propError,
-          );
-          // 继续处理其他属性
         }
+
+        console.log(`DEBUG: Inserted property value for ${property.key}`);
       }
     } else {
       console.log("DEBUG: No properties to process");
     }
 
-    // Insert dependency links if provided
+    // Insert dependency links if provided (atomic: ANY invalid or failing link MUST roll back transaction)
     if (
       instanceData.dependency_links &&
       Array.isArray(instanceData.dependency_links) &&
@@ -2510,30 +2650,24 @@ export const createInstanceData = async (instanceData, options = {}) => {
       `;
       const seenCreateDepLinks = new Set();
       for (const link of instanceData.dependency_links) {
-        if (link.antecedent_instance_id && link.dependency_rule_id) {
-          const depSig = `${link.antecedent_instance_id}:${link.dependency_rule_id}`;
-          if (seenCreateDepLinks.has(depSig)) continue;
-          seenCreateDepLinks.add(depSig);
-          try {
-            await client.query(insertLinkQuery, [
-              link.antecedent_instance_id,
-              instance.id, // The newly created instance is the dependent
-              link.dependency_rule_id,
-            ]);
-            console.log(
-              `DEBUG: Inserted instance dependency link: Antecedent=${link.antecedent_instance_id}, Dependent=${instance.id}, Rule=${link.dependency_rule_id}`,
-            );
-          } catch (linkError) {
-            console.error(
-              `DEBUG: Error inserting instance dependency link (Rule: ${link.dependency_rule_id}, Antecedent: ${link.antecedent_instance_id}):`,
-              linkError,
-            );
-            // Decide if this error should cause the whole transaction to fail
-            // throw linkError; // Uncomment to make it transactional
-          }
-        } else {
-          console.warn("DEBUG: Skipping invalid dependency link object:", link);
+        if (!link || !link.antecedent_instance_id || !link.dependency_rule_id) {
+          const err = new Error(
+            `Invalid dependency link object in createInstanceData: ${JSON.stringify(link)}`,
+          );
+          err.statusCode = 400;
+          throw err;
         }
+        const depSig = `${link.antecedent_instance_id}:${link.dependency_rule_id}`;
+        if (seenCreateDepLinks.has(depSig)) continue;
+        seenCreateDepLinks.add(depSig);
+        await client.query(insertLinkQuery, [
+          link.antecedent_instance_id,
+          instance.id, // The newly created instance is the dependent
+          link.dependency_rule_id,
+        ]);
+        console.log(
+          `DEBUG: Inserted instance dependency link: Antecedent=${link.antecedent_instance_id}, Dependent=${instance.id}, Rule=${link.dependency_rule_id}`,
+        );
       }
     } else {
       console.log("DEBUG: No dependency links provided to process.");
@@ -2658,64 +2792,87 @@ export const updateInstanceData = async (id, instanceData) => {
       );
       console.log("DEBUG: Deleted existing property values");
 
-      // 插入新的属性值
+      // 插入新的属性值 (atomic: ANY missing/unknown property or SQL error rolls back the entire update)
+      const targetElementumId = existingInstanceResult.rows[0].elementum_id;
       for (const prop of instanceData.properties) {
-        try {
-          if (!prop.property_id) {
-            console.error("DEBUG: Missing property_id in property data:", prop);
-            continue;
-          }
-
-          // 获取属性类型
-          const propertyQuery = `
-            SELECT key, value_type, required 
-            FROM property 
-            WHERE id = $1
-          `;
-
-          const propertyResult = await client.query(propertyQuery, [
-            prop.property_id,
-          ]);
-
-          if (propertyResult.rows.length === 0) {
-            console.error(
-              `DEBUG: Property with id ${prop.property_id} not found`,
-            );
-            continue;
-          }
-
-          const property = propertyResult.rows[0];
-          console.log(
-            `DEBUG: Found property ${property.key} with type ${property.value_type}`,
+        if (!prop || !prop.property_id) {
+          const err = new Error(
+            `Missing property_id in updateInstanceData property payload: ${JSON.stringify(prop)}`,
           );
+          err.statusCode = 400;
+          throw err;
+        }
 
-          // 确定要设置的字段名称
-          const valueField = getPropertyFieldName(property.value_type);
-          console.log(
-            `DEBUG: Using field ${valueField} for value:`,
-            prop.value,
+        const propertyQuery = `
+          SELECT key, value_type, sub_type, required, elementum_id
+          FROM property
+          WHERE id = $1
+        `;
+
+        const propertyResult = await client.query(propertyQuery, [
+          prop.property_id,
+        ]);
+
+        if (propertyResult.rows.length === 0) {
+          const err = new Error(
+            `Property with id ${prop.property_id} not found (transaction rolled back)`,
           );
+          err.statusCode = 400;
+          throw err;
+        }
 
-          // 根据类型处理值
-          let processedValue = prop.value;
-          if (
-            property.value_type === "ARRAY" &&
-            typeof prop.value === "string"
-          ) {
-            try {
-              processedValue = JSON.parse(prop.value);
-            } catch (e) {
-              console.error(`DEBUG: Error parsing array value: ${e.message}`);
-              processedValue = [prop.value];
-            }
+        const property = propertyResult.rows[0];
+        if (String(property.elementum_id) !== String(targetElementumId)) {
+          const err = new Error(
+            `Property ${prop.property_id} (${property.key}) does not belong to elementum ${targetElementumId}`,
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const valueField = getPropertyFieldName(property.value_type);
+        let processedValue = prop.value;
+        if (
+          property.value_type === "ARRAY" &&
+          typeof prop.value === "string"
+        ) {
+          try {
+            processedValue = JSON.parse(prop.value);
+          } catch (e) {
+            console.error(`DEBUG: Error parsing array value: ${e.message}`);
+            processedValue = [prop.value];
           }
+        }
+
+        if (valueField === "value_date") {
+          const dateCols = buildDateStorageColumns(processedValue, property.sub_type);
+          await client.query(
+            `
+              INSERT INTO property_instance (
+                instance_id,
+                property_id,
+                value_date,
+                value_string,
+                value_json
+              ) VALUES (
+                $1, $2, $3, $4, $5
+              )
+            `,
+            [
+              id,
+              prop.property_id,
+              dateCols.valueDate,
+              dateCols.valueString,
+              dateCols.valueJson ? JSON.stringify(dateCols.valueJson) : null,
+            ],
+          );
+        } else {
           const dbParamValue = coerceDbPropertyValue(
             property.value_type,
             valueField,
             processedValue,
+            property.sub_type,
           );
-
-          // 插入属性值
           const insertPropertyQuery = `
             INSERT INTO property_instance (
               instance_id,
@@ -2725,27 +2882,20 @@ export const updateInstanceData = async (id, instanceData) => {
               $1, $2, $3
             )
           `;
-
           await client.query(insertPropertyQuery, [
             id,
             prop.property_id,
             dbParamValue,
           ]);
-
-          console.log(`DEBUG: Inserted property value for ${property.key}`);
-        } catch (propError) {
-          console.error(
-            `DEBUG: Error inserting property ${prop.property_id}:`,
-            propError,
-          );
-          // 继续处理其他属性
         }
+
+        console.log(`DEBUG: Inserted property value for ${property.key}`);
       }
     } else {
       console.log("DEBUG: No properties to update");
     }
 
-    // Update dependency links if provided
+    // Update dependency links if provided (atomic: ANY invalid/failing link rolls back the entire update)
     if (
       instanceData.dependency_links &&
       Array.isArray(instanceData.dependency_links)
@@ -2772,31 +2922,26 @@ export const updateInstanceData = async (id, instanceData) => {
               dependency_rule_id
             ) VALUES ($1, $2, $3)
           `;
+        const seenUpdateDepLinks = new Set();
         for (const link of instanceData.dependency_links) {
-          if (link.antecedent_instance_id && link.dependency_rule_id) {
-            try {
-              await client.query(insertLinkQuery, [
-                link.antecedent_instance_id,
-                id, // The instance being updated is the dependent
-                link.dependency_rule_id,
-              ]);
-              console.log(
-                `DEBUG: Inserted instance dependency link: Antecedent=${link.antecedent_instance_id}, Dependent=${id}, Rule=${link.dependency_rule_id}`,
-              );
-            } catch (linkError) {
-              console.error(
-                `DEBUG: Error inserting instance dependency link during update (Rule: ${link.dependency_rule_id}, Antecedent: ${link.antecedent_instance_id}):`,
-                linkError,
-              );
-              // Decide if this error should cause the whole transaction to fail
-              // throw linkError; // Uncomment to make it transactional
-            }
-          } else {
-            console.warn(
-              "DEBUG: Skipping invalid dependency link object during update:",
-              link,
+          if (!link || !link.antecedent_instance_id || !link.dependency_rule_id) {
+            const err = new Error(
+              `Invalid dependency link object in updateInstanceData: ${JSON.stringify(link)}`,
             );
+            err.statusCode = 400;
+            throw err;
           }
+          const depSig = `${link.antecedent_instance_id}:${link.dependency_rule_id}`;
+          if (seenUpdateDepLinks.has(depSig)) continue;
+          seenUpdateDepLinks.add(depSig);
+          await client.query(insertLinkQuery, [
+            link.antecedent_instance_id,
+            id, // The instance being updated is the dependent
+            link.dependency_rule_id,
+          ]);
+          console.log(
+            `DEBUG: Inserted instance dependency link: Antecedent=${link.antecedent_instance_id}, Dependent=${id}, Rule=${link.dependency_rule_id}`,
+          );
         }
       } else {
         console.log("DEBUG: No new dependency links provided to insert.");
@@ -3418,19 +3563,40 @@ export const updateInstanceProperties = async (
       [id],
     );
 
-    // 处理每个属性值
+    // 处理每个属性值 (atomic: unknown/cross-elementum property_id rolls back entire update)
     for (const prop of propsArray) {
-      // 获取属性类型
+      if (!prop || !prop.property_id) {
+        const err = new Error(
+          `Missing property_id in updateInstanceProperties payload: ${JSON.stringify(prop)}`,
+        );
+        err.statusCode = 400;
+        throw err;
+      }
       const propertyQuery = `
-        SELECT value_type FROM property WHERE id = $1
+        SELECT key, value_type, sub_type, elementum_id FROM property WHERE id = $1
       `;
 
       const propertyResult = await client.query(propertyQuery, [
         prop.property_id,
       ]);
-      const valueType = propertyResult.rows[0]?.value_type || "STRING";
+      if (propertyResult.rows.length === 0) {
+        const err = new Error(
+          `Property with id ${prop.property_id} not found (transaction rolled back)`,
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+      const propMeta = propertyResult.rows[0];
+      if (String(propMeta.elementum_id) !== String(instance.elementum_id)) {
+        const err = new Error(
+          `Property ${prop.property_id} (${propMeta.key}) does not belong to elementum ${instance.elementum_id}`,
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+      const valueType = propMeta.value_type;
+      const subType = propMeta.sub_type;
 
-      // 根据属性类型确定要设置的字段
       const valueField = getPropertyFieldName(valueType);
       let normalizedPropValue = prop.value;
       if (valueType === "ARRAY" && typeof prop.value === "string") {
@@ -3440,13 +3606,7 @@ export const updateInstanceProperties = async (
           normalizedPropValue = [prop.value];
         }
       }
-      const dbPropValue = coerceDbPropertyValue(
-        valueType,
-        valueField,
-        normalizedPropValue,
-      );
 
-      // 检查属性值是否已存在
       const checkQuery = `
         SELECT id FROM property_instance 
         WHERE instance_id = $1 AND property_id = $2
@@ -3457,67 +3617,115 @@ export const updateInstanceProperties = async (
         prop.property_id,
       ]);
 
-      if (checkResult.rows.length > 0) {
-        // 更新现有属性值
-        const propertyUpdateQuery = `
-          UPDATE property_instance SET
-            ${valueField} = $1
-          WHERE id = $2
-          RETURNING *
-        `;
-
-        const propertyUpdateParams = [dbPropValue, checkResult.rows[0].id];
-
-        const propertyUpdateResult = await client.query(
-          propertyUpdateQuery,
-          propertyUpdateParams,
-        );
-
-        instance.properties.push({
-          id: propertyUpdateResult.rows[0].id,
-          property_id: prop.property_id,
-          value_type: valueType,
-          value: normalizedPropValue,
-        });
+      if (valueField === "value_date") {
+        const dateCols = buildDateStorageColumns(normalizedPropValue, subType);
+        const dateJsonStr = dateCols.valueJson ? JSON.stringify(dateCols.valueJson) : null;
+        if (checkResult.rows.length > 0) {
+          const propertyUpdateResult = await client.query(
+            `
+              UPDATE property_instance SET
+                value_date = $1,
+                value_string = $2,
+                value_json = $3
+              WHERE id = $4
+              RETURNING *
+            `,
+            [dateCols.valueDate, dateCols.valueString, dateJsonStr, checkResult.rows[0].id],
+          );
+          instance.properties.push({
+            id: propertyUpdateResult.rows[0].id,
+            property_id: prop.property_id,
+            value_type: valueType,
+            value: dateCols.valueString ?? dateCols.valueDate,
+          });
+        } else {
+          const propertyInsertResult = await client.query(
+            `
+              INSERT INTO property_instance (
+                instance_id,
+                property_id,
+                value_date,
+                value_string,
+                value_json
+              ) VALUES (
+                $1, $2, $3, $4, $5
+              ) RETURNING *
+            `,
+            [id, prop.property_id, dateCols.valueDate, dateCols.valueString, dateJsonStr],
+          );
+          instance.properties.push({
+            id: propertyInsertResult.rows[0].id,
+            property_id: prop.property_id,
+            value_type: valueType,
+            value: dateCols.valueString ?? dateCols.valueDate,
+          });
+        }
       } else {
-        // 插入新属性值
-        const propertyInsertQuery = `
-          INSERT INTO property_instance (
-            instance_id, 
-            property_id, 
-            ${valueField}
-          ) VALUES (
-            $1, $2, $3
-          ) RETURNING *
-        `;
-
-        const propertyInsertParams = [id, prop.property_id, dbPropValue];
-
-        const propertyInsertResult = await client.query(
-          propertyInsertQuery,
-          propertyInsertParams,
+        const dbPropValue = coerceDbPropertyValue(
+          valueType,
+          valueField,
+          normalizedPropValue,
+          subType,
         );
-
-        instance.properties.push({
-          id: propertyInsertResult.rows[0].id,
-          property_id: prop.property_id,
-          value_type: valueType,
-          value: normalizedPropValue,
-        });
+        if (checkResult.rows.length > 0) {
+          const propertyUpdateQuery = `
+            UPDATE property_instance SET
+              ${valueField} = $1
+            WHERE id = $2
+            RETURNING *
+          `;
+          const propertyUpdateResult = await client.query(
+            propertyUpdateQuery,
+            [dbPropValue, checkResult.rows[0].id],
+          );
+          instance.properties.push({
+            id: propertyUpdateResult.rows[0].id,
+            property_id: prop.property_id,
+            value_type: valueType,
+            value: normalizedPropValue,
+          });
+        } else {
+          const propertyInsertQuery = `
+            INSERT INTO property_instance (
+              instance_id, 
+              property_id, 
+              ${valueField}
+            ) VALUES (
+              $1, $2, $3
+            ) RETURNING *
+          `;
+          const propertyInsertResult = await client.query(
+            propertyInsertQuery,
+            [id, prop.property_id, dbPropValue],
+          );
+          instance.properties.push({
+            id: propertyInsertResult.rows[0].id,
+            property_id: prop.property_id,
+            value_type: valueType,
+            value: normalizedPropValue,
+          });
+        }
       }
     }
 
-    // Optional: update instance_dependency links for specified rules (removes stale links on re-parenting)
+    // Optional: update instance_dependency links for specified rules (atomic: malformed links throw & rollback)
     if (
       options &&
       Array.isArray(options.dependency_links) &&
       options.dependency_links.length > 0
     ) {
+      for (const link of options.dependency_links) {
+        if (!link || !link.antecedent_instance_id || !link.dependency_rule_id) {
+          const err = new Error(
+            `Invalid dependency link object in updateInstanceProperties: ${JSON.stringify(link)}`,
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+      }
       const ruleIds = [
         ...new Set(
-          options.dependency_links
-            .map((l) => l && l.dependency_rule_id)
-            .filter(Boolean),
+          options.dependency_links.map((l) => l.dependency_rule_id),
         ),
       ];
       if (ruleIds.length > 0) {
@@ -3529,17 +3737,15 @@ export const updateInstanceProperties = async (
         }
         const seenUpdDepLinks = new Set();
         for (const link of options.dependency_links) {
-          if (link && link.antecedent_instance_id && link.dependency_rule_id) {
-            const depSig = `${link.antecedent_instance_id}:${link.dependency_rule_id}`;
-            if (seenUpdDepLinks.has(depSig)) continue;
-            seenUpdDepLinks.add(depSig);
-            await client.query(
-              `INSERT INTO instance_dependency (antecedent_instance_id, dependent_instance_id, dependency_rule_id)
-               VALUES ($1, $2, $3)
-               ON CONFLICT (antecedent_instance_id, dependent_instance_id, dependency_rule_id) DO NOTHING`,
-              [link.antecedent_instance_id, id, link.dependency_rule_id],
-            );
-          }
+          const depSig = `${link.antecedent_instance_id}:${link.dependency_rule_id}`;
+          if (seenUpdDepLinks.has(depSig)) continue;
+          seenUpdDepLinks.add(depSig);
+          await client.query(
+            `INSERT INTO instance_dependency (antecedent_instance_id, dependent_instance_id, dependency_rule_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (antecedent_instance_id, dependent_instance_id, dependency_rule_id) DO NOTHING`,
+            [link.antecedent_instance_id, id, link.dependency_rule_id],
+          );
         }
       }
     }

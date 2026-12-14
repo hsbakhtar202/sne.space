@@ -1,7 +1,17 @@
 // src/services/db/dbConnector.js
 import pkg from 'pg';
 import { AsyncLocalStorage } from 'async_hooks';
-const { Pool } = pkg;
+const { Pool, types } = pkg;
+
+// Guarantee PostgreSQL TIMESTAMP WITHOUT TIME ZONE (OID 1114) is ALWAYS parsed as UTC,
+// immune to the host OS local timezone (prevents +/- host-offset calendar-day shifts).
+types.setTypeParser(1114, (val) => {
+  if (val === null || val === undefined) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const iso = s.includes('T') ? s : s.replace(' ', 'T');
+  return /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(iso) ? new Date(iso) : new Date(`${iso}Z`);
+});
 
 // AsyncLocalStorage for project schema context (multi-tenancy)
 export const projectContext = new AsyncLocalStorage();

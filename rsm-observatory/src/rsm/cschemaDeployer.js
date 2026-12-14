@@ -94,7 +94,7 @@ export async function loadSchemaMetadata(pool, schemaName) {
   try {
     await client.query(`SET search_path TO "${schemaName}", public`);
     const elems = await client.query('SELECT id, code, name, type FROM elementum');
-    const props = await client.query('SELECT id, elementum_id, key, value_type, required FROM property');
+    const props = await client.query('SELECT id, elementum_id, key, value_type, sub_type, required FROM property');
     const cyclos = await client.query('SELECT id, name FROM cyclo');
     const cycloSteps = await client.query(`
       SELECT c.name AS cyclo_name, cp.cyclo_id, cp.praxis_id, cp.sequence, p.name AS praxis_name, p.nature, p.logic
