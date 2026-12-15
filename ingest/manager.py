@@ -125,20 +125,44 @@ def get_object_lock(name: str) -> threading.Lock:
         return _enrich_locks[name]
 
 
-def atomic_write_json(file_path: Path, data: Any, skip_if_unchanged: bool = True) -> bool:
+def _is_event_envelope(data: Any) -> bool:
+    if not isinstance(data, dict) or len(data) != 1:
+        return False
+    val = next(iter(data.values()))
+    return isinstance(val, dict) and (
+        "name" in val or "photometry" in val or "spectra" in val or "sources" in val or "claimedtype" in val
+    )
+
+
+def atomic_write_json(
+    file_path: Path,
+    data: Any,
+    skip_if_unchanged: bool = True,
+    record_ledger: bool = True,
+) -> bool:
     """Write JSON data to disk atomically using temporary file and os.replace.
+
+    When writing a canonical AstroCats event envelope (``record_ledger=True``),
+    routes through ``ingest.event_ledger.commit_event_with_ledger`` so observation-
+    and assertion-level diffs are recorded in the crash-recoverable append-only
+    ledger (``$SNE_RUNTIME_DIR/logs/event_changes.jsonl``) alongside the atomic
+    event JSON replacement.
 
     Returns ``True`` when the file was written, ``False`` when an identical file
     already existed.
-
-    ``skip_if_unchanged`` matters more than it looks. An enrichment run that finds
-    nothing new used to rewrite the file with byte-identical content, which bumped
-    ``st_mtime_ns``. The rendered-page cache versions entries by mtime+size, so
-    every no-op enrichment invalidated a perfectly good cached page and forced a
-    full ~40 ms re-render on the next request -- and since rendering schedules more
-    enrichment, that became a self-sustaining loop. Comparing serialised bytes
-    first makes a no-op genuinely a no-op.
     """
+    if record_ledger and file_path.suffix == ".json" and _is_event_envelope(data):
+        try:
+            from ingest.event_ledger import commit_event_with_ledger
+            res = commit_event_with_ledger(
+                file_path,
+                data,
+                skip_if_unchanged=skip_if_unchanged,
+            )
+            return bool(res.get("written"))
+        except Exception as exc:
+            logger.warning("Ledger-backed write fallback for %s: %s", file_path, exc)
+
     file_path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(data, indent=2)
     if skip_if_unchanged:
@@ -184,7 +208,7 @@ def mirror_event_to_runtime(file_path: Path, event_data: Any) -> None:
         mirror_path = rt_dir / "events" / epoch_dir / file_path.name
         if mirror_path.resolve() == file_path.resolve():
             return
-        atomic_write_json(mirror_path, event_data)
+        atomic_write_json(mirror_path, event_data, record_ledger=False)
     except Exception:
         pass
 
@@ -356,57 +380,79 @@ def merge_event_data(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict
             ex_obj.setdefault("alias", []).append({"value": val, "source": src})
             ex_aliases.add(val)
 
-    # Add missing primary quantities
-    for key in ("ra", "dec", "claimedtype", "redshift", "discoverdate", "discoverer"):
-        if key not in ex_obj and key in inc_obj:
-            val_list = inc_obj[key]
-            # Remap sources
-            remapped = []
-            for item in val_list:
-                item_copy = dict(item)
-                item_copy["source"] = source_alias_map.get(item.get("source"), "1")
-                remapped.append(item_copy)
-            ex_obj[key] = remapped
+    # Preserve competing assertions across primary metadata quantities (never silently drop revisions)
+    for key in ("ra", "dec", "claimedtype", "redshift", "discoverdate", "discoverer", "host"):
+        if key not in inc_obj:
+            continue
+        inc_list = inc_obj.get(key) or []
+        if not isinstance(inc_list, list):
+            continue
+        ex_list = ex_obj.setdefault(key, [])
+        existing_pairs = {
+            (str(item.get("value", "")).strip().lower(), str(item.get("source", "")).strip())
+            for item in ex_list
+            if isinstance(item, dict) and item.get("value") is not None
+        }
+        for item in inc_list:
+            if not isinstance(item, dict) or item.get("value") is None:
+                continue
+            item_copy = dict(item)
+            remapped_src = str(source_alias_map.get(item.get("source"), "1"))
+            item_copy["source"] = remapped_src
+            pair = (str(item_copy.get("value", "")).strip().lower(), remapped_src)
+            if pair[0] and pair not in existing_pairs:
+                ex_list.append(item_copy)
+                existing_pairs.add(pair)
 
-    # Merge photometry
+    # Merge photometry using stable observation_id so revised reductions of the same exposure
+    # (same exposure_id, different reduction_id / observation_id) are preserved alongside prior ones.
+    from ingest.event_ledger import compute_photometry_ids, compute_spectrum_ids, stamp_observation_metadata
+
     if "photometry" in inc_obj:
         ex_photo = ex_obj.setdefault("photometry", [])
-        # Set of existing (time, band) tuples
-        existing_pts = set()
+        existing_obs_ids = set()
         for p in ex_photo:
-            try:
-                t = round(float(p.get("time", 0)), 3)
-                b = p.get("band", "")
-                existing_pts.add((t, b))
-            except Exception:
-                pass
+            if isinstance(p, dict):
+                _, _, oid = compute_photometry_ids(ex_name, p)
+                existing_obs_ids.add(p.get("observation_id") or oid)
 
         for p in inc_obj["photometry"]:
-            try:
-                t = round(float(p.get("time", 0)), 3)
-                b = p.get("band", "")
-                if (t, b) not in existing_pts:
-                    p_copy = dict(p)
-                    p_copy["source"] = source_alias_map.get(p.get("source"), "1")
-                    ex_photo.append(p_copy)
-                    existing_pts.add((t, b))
-            except Exception:
-                pass
+            if not isinstance(p, dict):
+                continue
+            p_copy = dict(p)
+            p_copy["source"] = source_alias_map.get(p.get("source"), "1")
+            exp_id, red_id, oid = compute_photometry_ids(ex_name, p_copy)
+            p_copy["exposure_id"] = exp_id
+            p_copy["reduction_id"] = red_id
+            p_copy["observation_id"] = oid
+            if oid not in existing_obs_ids:
+                ex_photo.append(p_copy)
+                existing_obs_ids.add(oid)
 
-        ex_photo.sort(key=lambda x: float(x.get("time", 0)))
+        ex_photo.sort(key=lambda x: float(x.get("time", 0) or 0))
 
-    # Merge spectra
+    # Merge spectra using stable observation_id (preserves revised reductions too)
     if "spectra" in inc_obj:
         ex_spectra = ex_obj.setdefault("spectra", [])
-        existing_filenames = {s.get("filename") for s in ex_spectra if s.get("filename")}
+        existing_spec_ids = set()
+        for s in ex_spectra:
+            if isinstance(s, dict):
+                _, _, oid = compute_spectrum_ids(ex_name, s)
+                existing_spec_ids.add(s.get("observation_id") or oid)
         for s in inc_obj["spectra"]:
-            fn = s.get("filename")
-            if fn and fn not in existing_filenames:
-                s_copy = dict(s)
-                s_copy["source"] = source_alias_map.get(s.get("source"), "1")
+            if not isinstance(s, dict):
+                continue
+            s_copy = dict(s)
+            s_copy["source"] = source_alias_map.get(s.get("source"), "1")
+            exp_id, red_id, oid = compute_spectrum_ids(ex_name, s_copy)
+            s_copy["exposure_id"] = exp_id
+            s_copy["reduction_id"] = red_id
+            s_copy["observation_id"] = oid
+            if oid not in existing_spec_ids:
                 ex_spectra.append(s_copy)
-                existing_filenames.add(fn)
+                existing_spec_ids.add(oid)
 
+    stamp_observation_metadata(ex_name, ex_obj)
     return existing
 
 
@@ -1592,7 +1638,7 @@ def enrich_event(
             flat_json = SUPERNOVAE_OUTPUT / "json" / file_path.name
             if flat_json.parent.is_dir():
                 try:
-                    atomic_write_json(flat_json, event_data)
+                    atomic_write_json(flat_json, event_data, record_ledger=False)
                 except Exception:
                     pass
         print(f"Updated {file_path.name} with enriched broker data.")

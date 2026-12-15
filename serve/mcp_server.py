@@ -750,5 +750,108 @@ def measure_spectral_lines(name: str, epoch_index: int = 0) -> Dict[str, Any]:
     return _measure_lines(canon_name, ev_data, epoch_index=int(epoch_index))
 
 
+@mcp.tool()
+def get_recent_changes(
+    limit: int = 50,
+    change_type: Optional[str] = None,
+    event: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Discover newly updated supernovae from the observation- and assertion-level event ledger.
+
+    Args:
+        limit: Maximum number of committed change entries to return (default 50).
+        change_type: Optional filter ('new_observation', 'revised_observation', 'revised_interpretation').
+        event: Optional supernova name or designation to filter by.
+    """
+    from ingest.event_ledger import get_recent_changes as _ledger_recent
+
+    ev_canon = None
+    if event:
+        resolved, _ = _resolve_event(event)
+        ev_canon = resolved or event
+    return _ledger_recent(limit=limit, change_type=change_type, event=ev_canon)
+
+
+@mcp.tool()
+def get_event_history(
+    event: str,
+    limit: int = 200,
+    change_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retrieve the complete chronological evolution of a supernova (observations, revisions, interpretations).
+
+    Args:
+        event: Supernova name, IAU designation, or alias (e.g. 'SN2024ggi').
+        limit: Maximum number of history entries to return (default 200).
+        change_type: Optional filter ('new_observation', 'revised_observation', 'revised_interpretation').
+    """
+    from ingest.event_ledger import get_event_history as _ledger_history
+
+    resolved, _ = _resolve_event(event)
+    return _ledger_history(resolved or event, limit=limit, change_type=change_type)
+
+
+@mcp.tool()
+def get_reclassifications(
+    limit: int = 50,
+    since: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Identify supernovae whose scientific classification changed or gained competing claims.
+
+    Args:
+        limit: Maximum number of reclassification entries to return (default 50).
+        since: Optional cursor (ledger seq integer or ISO-8601 UTC timestamp).
+    """
+    from ingest.event_ledger import get_reclassifications as _ledger_reclass
+
+    return _ledger_reclass(limit=limit, since=since)
+
+
+@mcp.tool()
+def get_changes_since(
+    cursor: str = "0",
+    limit: int = 100,
+    change_type: Optional[str] = None,
+    event: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Incrementally synchronize event changes after a previous cursor without re-downloading full records.
+
+    Args:
+        cursor: Previous next_cursor (integer seq or ISO-8601 UTC timestamp). Pass '0' from start.
+        limit: Maximum number of change entries per page (default 100).
+        change_type: Optional filter ('new_observation', 'revised_observation', 'revised_interpretation').
+        event: Optional supernova name filter.
+    """
+    from ingest.event_ledger import get_changes_since as _ledger_since
+
+    ev_canon = None
+    if event:
+        resolved, _ = _resolve_event(event)
+        ev_canon = resolved or event
+    return _ledger_since(cursor, limit=limit, change_type=change_type, event=ev_canon)
+
+
+@mcp.tool()
+def get_conflicting_observations(
+    limit: int = 50,
+    event: Optional[str] = None,
+    conflict_kind: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Identify supernovae with conflicting classifications, discordant redshifts, or discrepant reductions.
+
+    Args:
+        limit: Maximum number of conflict entries to return (default 50).
+        event: Optional supernova name filter.
+        conflict_kind: Optional filter ('classification_conflict', 'redshift_conflict', 'photometry_reduction_discrepancy').
+    """
+    from ingest.event_ledger import get_conflicting_observations as _ledger_conflicts
+
+    ev_canon = None
+    if event:
+        resolved, _ = _resolve_event(event)
+        ev_canon = resolved or event
+    return _ledger_conflicts(limit=limit, event=ev_canon, conflict_kind=conflict_kind)
+
+
 if __name__ == "__main__":
     mcp.run()

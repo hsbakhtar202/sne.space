@@ -342,6 +342,124 @@
         "readOnlyHint": true
       },
       "getEndpoint": "https://sne.space/api/mcp/call/calculate_cosmology?z={z}"
+    },
+    {
+      "name": "get_recent_changes",
+      "description": "Discover newly updated supernovae from the observation- and assertion-level tri-temporal event ledger (new_observation, revised_observation, revised_interpretation).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "default": 50
+          },
+          "change_type": {
+            "type": "string",
+            "description": "Optional filter: new_observation, revised_observation, or revised_interpretation"
+          },
+          "event": {
+            "type": "string",
+            "description": "Optional supernova name filter"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "getEndpoint": "https://sne.space/api/changes?limit={limit}"
+    },
+    {
+      "name": "get_event_history",
+      "description": "Retrieve the chronological observation, reduction, and interpretation evolution of a supernova with previous_value, new_value, and three timestamps (observed_at, published_at, ingested_at).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "description": "Supernova name or designation (e.g. SN2024ggi)"
+          },
+          "limit": {
+            "type": "integer",
+            "default": 200
+          }
+        },
+        "required": [
+          "event"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "getEndpoint": "https://sne.space/api/changes/{event}"
+    },
+    {
+      "name": "get_reclassifications",
+      "description": "Identify supernovae whose scientific classification (claimedtype) changed or gained a competing classification assertion.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "default": 50
+          },
+          "since": {
+            "type": "string",
+            "description": "Optional cursor (seq integer or ISO-8601 UTC timestamp)"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "getEndpoint": "https://sne.space/api/changes/reclassifications"
+    },
+    {
+      "name": "get_changes_since",
+      "description": "Incrementally synchronize committed event changes after a previous cursor (ledger seq integer or ISO-8601 UTC timestamp) without re-downloading entire supernova records.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string",
+            "description": "Previous next_cursor (integer seq or ISO-8601 UTC timestamp)"
+          },
+          "limit": {
+            "type": "integer",
+            "default": 100
+          }
+        },
+        "required": [
+          "cursor"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "getEndpoint": "https://sne.space/api/changes?since={cursor}"
+    },
+    {
+      "name": "get_conflicting_observations",
+      "description": "Identify supernovae with competing classifications, discordant redshifts, or discrepant photometry reductions (>0.15 mag) requiring investigation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "default": 50
+          },
+          "event": {
+            "type": "string"
+          },
+          "conflict_kind": {
+            "type": "string",
+            "description": "Optional filter: classification_conflict, redshift_conflict, or photometry_reduction_discrepancy"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "getEndpoint": "https://sne.space/api/changes/conflicts"
     }
   ],
   "authentication": "none",

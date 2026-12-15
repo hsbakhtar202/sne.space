@@ -2878,6 +2878,66 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                 except Exception:
                     pass
             res = {"results": recent_list, "count": len(recent_list)}
+
+        elif tool_name == "get_recent_changes":
+            from ingest.event_ledger import get_recent_changes as _ledger_recent
+            ev_arg = str(args.get("event") or args.get("name") or "").strip() or None
+            if ev_arg:
+                resolved, _ = _resolve_event(ev_arg)
+                ev_arg = resolved or ev_arg
+            res = _ledger_recent(
+                limit=int(args.get("limit", 50)),
+                change_type=(str(args.get("change_type") or "").strip() or None),
+                event=ev_arg,
+            )
+
+        elif tool_name == "get_event_history":
+            from ingest.event_ledger import get_event_history as _ledger_history
+            ev_arg = str(args.get("event") or args.get("name") or "").strip()
+            if not ev_arg:
+                res = {"error": "Missing required parameter 'event'"}
+            else:
+                resolved, _ = _resolve_event(ev_arg)
+                res = _ledger_history(
+                    resolved or ev_arg,
+                    limit=int(args.get("limit", 200)),
+                    change_type=(str(args.get("change_type") or "").strip() or None),
+                )
+
+        elif tool_name == "get_reclassifications":
+            from ingest.event_ledger import get_reclassifications as _ledger_reclass
+            res = _ledger_reclass(
+                limit=int(args.get("limit", 50)),
+                since=(args.get("since") if args.get("since") not in (None, "") else None),
+            )
+
+        elif tool_name == "get_changes_since":
+            from ingest.event_ledger import get_changes_since as _ledger_since
+            cursor_arg = args.get("cursor")
+            if cursor_arg is None or str(cursor_arg).strip() == "":
+                cursor_arg = args.get("since", "0")
+            ev_arg = str(args.get("event") or args.get("name") or "").strip() or None
+            if ev_arg:
+                resolved, _ = _resolve_event(ev_arg)
+                ev_arg = resolved or ev_arg
+            res = _ledger_since(
+                cursor_arg,
+                limit=int(args.get("limit", 100)),
+                change_type=(str(args.get("change_type") or "").strip() or None),
+                event=ev_arg,
+            )
+
+        elif tool_name == "get_conflicting_observations":
+            from ingest.event_ledger import get_conflicting_observations as _ledger_conflicts
+            ev_arg = str(args.get("event") or args.get("name") or "").strip() or None
+            if ev_arg:
+                resolved, _ = _resolve_event(ev_arg)
+                ev_arg = resolved or ev_arg
+            res = _ledger_conflicts(
+                limit=int(args.get("limit", 50)),
+                event=ev_arg,
+                conflict_kind=(str(args.get("conflict_kind") or "").strip() or None),
+            )
         else:
             res = {"error": f"Unknown tool '{tool_name}'"}
     except Exception as e:
@@ -5560,6 +5620,72 @@ class Handler(SimpleHTTPRequestHandler):
                 self._send(200, "application/json; charset=utf-8", json.dumps(resp, indent=2).encode("utf-8"))
                 return
 
+        # Observation- and Assertion-Level Event Ledger API:
+        #   GET /api/changes                              (recent changes, or incremental sync with ?since=<cursor>)
+        #   GET /api/changes/reclassifications            (scientific classification changes & competing types)
+        #   GET /api/changes/conflicts                    (conflicting assertions & discrepant reductions)
+        #   GET /api/changes/<event>                      (full chronological history for one event)
+        if path in ("/api/changes", "/api/changes/") or path.startswith("/api/changes/"):
+            from ingest.event_ledger import (
+                get_changes_since as _ledger_since,
+                get_conflicting_observations as _ledger_conflicts,
+                get_event_history as _ledger_history,
+                get_recent_changes as _ledger_recent,
+                get_reclassifications as _ledger_reclass,
+            )
+            sub = path[len("/api/changes"):].strip("/")
+            limit_raw = query.get("limit", [""])[0].strip()
+            try:
+                limit_val = int(limit_raw) if limit_raw else None
+            except ValueError:
+                limit_val = None
+            change_type_val = query.get("change_type", [""])[0].strip() or None
+            event_q = query.get("event", query.get("name", [""]))[0].strip() or None
+            if event_q:
+                resolved_q, _ = _resolve_event(event_q)
+                event_q = resolved_q or event_q
+
+            if sub == "":
+                cursor_q = query.get("since", query.get("cursor", [""]))[0].strip()
+                if cursor_q:
+                    resp = _ledger_since(
+                        cursor_q,
+                        limit=limit_val or 100,
+                        change_type=change_type_val,
+                        event=event_q,
+                    )
+                else:
+                    resp = _ledger_recent(
+                        limit=limit_val or 50,
+                        change_type=change_type_val,
+                        event=event_q,
+                    )
+            elif sub == "reclassifications":
+                since_q = query.get("since", query.get("cursor", [""]))[0].strip() or None
+                resp = _ledger_reclass(limit=limit_val or 50, since=since_q)
+            elif sub == "conflicts":
+                kind_q = query.get("conflict_kind", query.get("kind", [""]))[0].strip() or None
+                resp = _ledger_conflicts(
+                    limit=limit_val or 50,
+                    event=event_q,
+                    conflict_kind=kind_q,
+                )
+            else:
+                ev_target = urllib.parse.unquote(sub)
+                resolved_ev, _ = _resolve_event(ev_target)
+                resp = _ledger_history(
+                    resolved_ev or ev_target,
+                    limit=limit_val or 200,
+                    change_type=change_type_val,
+                )
+            self._send(
+                200,
+                "application/json; charset=utf-8",
+                json.dumps(resp, indent=2).encode("utf-8"),
+                {"Cache-Control": "no-cache"},
+            )
+            return
+
         # Classification Type Filter API: /api/by-type
         if path == "/api/by-type":
             target_type = query.get("type", [""])[0].strip().lower()
@@ -6576,6 +6702,14 @@ def main():
         except Exception as exc:
             print(f"[persistence] sentinel failed: {exc}", flush=True)
     print(f"[data_paths] event corpus: {DATA_OUT}", flush=True)
+    # Reconcile any crash-interrupted ledger publication revisions before serving.
+    try:
+        from ingest.event_ledger import reconcile_ledger as _reconcile_event_ledger
+        _rec = _reconcile_event_ledger()
+        if _rec.get("committed") or _rec.get("rolled_back"):
+            print(f"[event_ledger] startup reconciliation: {_rec}", flush=True)
+    except Exception as exc:
+        print(f"[event_ledger] startup reconciliation skipped: {exc}", flush=True)
     # Warm names cache & spatial cone index
     _names_maps()
     if init_cone_index is not None:

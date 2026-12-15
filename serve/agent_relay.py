@@ -1339,5 +1339,127 @@ MCP_TOOLS = [
             }
         },
         "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "get_recent_changes",
+        "title": "Get Recent Observation & Assertion Changes",
+        "description": "Discover newly updated supernovae from the observation- and assertion-level tri-temporal event ledger (observed_at, published_at, ingested_at). Distinguishes new_observation, revised_observation, and revised_interpretation with previous_value, new_value, and an incremental next_cursor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of committed change entries to return (default: 50, max: 500)",
+                    "default": 50
+                },
+                "change_type": {
+                    "type": "string",
+                    "description": "Optional filter: 'new_observation', 'revised_observation', or 'revised_interpretation'"
+                },
+                "event": {
+                    "type": "string",
+                    "description": "Optional supernova name or designation to filter by (e.g. 'SN2024ggi')"
+                }
+            }
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "get_event_history",
+        "title": "Get Event Observation & Interpretation History",
+        "description": "Retrieve the complete chronological evolution of a supernova across all committed ledger revisions: new observations, revised reductions of existing exposures, competing interpretations, previous/new values, and three timestamps (observed_at, published_at, ingested_at).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "event": {
+                    "type": "string",
+                    "description": "Supernova name, IAU designation, or alias (e.g. 'SN2024ggi', 'SN2023ixf')"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of history records to return (default: 200, max: 1000)",
+                    "default": 200
+                },
+                "change_type": {
+                    "type": "string",
+                    "description": "Optional filter: 'new_observation', 'revised_observation', or 'revised_interpretation'"
+                }
+            },
+            "required": ["event"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "get_reclassifications",
+        "title": "Get Supernova Reclassifications",
+        "description": "Identify supernovae whose scientific classification (claimedtype) changed or gained a competing spectroscopic/photometric classification, returning previous_value, new_value, competing assertions, and cursor for polling.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of reclassification records to return (default: 50, max: 500)",
+                    "default": 50
+                },
+                "since": {
+                    "type": "string",
+                    "description": "Optional cursor (seq integer or ISO-8601 UTC timestamp) to return only reclassifications after this point"
+                }
+            }
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "get_changes_since",
+        "title": "Incrementally Sync Event Changes Since Cursor",
+        "description": "Incrementally synchronize with sne.space from a previous cursor (ledger seq integer or ISO-8601 UTC timestamp) without re-downloading full supernova records. Returns ordered committed changes and next_cursor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cursor": {
+                    "type": "string",
+                    "description": "Previous next_cursor (integer sequence number like '42' or ISO-8601 UTC timestamp like '2026-12-15T00:00:00Z'). Pass '0' to start from the beginning."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of change entries per page (default: 100, max: 1000)",
+                    "default": 100
+                },
+                "change_type": {
+                    "type": "string",
+                    "description": "Optional filter: 'new_observation', 'revised_observation', or 'revised_interpretation'"
+                },
+                "event": {
+                    "type": "string",
+                    "description": "Optional supernova name to filter incremental updates"
+                }
+            },
+            "required": ["cursor"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "get_conflicting_observations",
+        "title": "Get Conflicting Observations & Competing Assertions",
+        "description": "Identify supernovae with scientific discrepancies requiring investigation: competing classifications (classification_conflict), discordant redshifts (redshift_conflict), or revised photometry reductions differing >0.15 mag for the same exposure (photometry_reduction_discrepancy).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of conflict records to return (default: 50, max: 500)",
+                    "default": 50
+                },
+                "event": {
+                    "type": "string",
+                    "description": "Optional supernova name to inspect conflicts for a single event"
+                },
+                "conflict_kind": {
+                    "type": "string",
+                    "description": "Optional filter: 'classification_conflict', 'redshift_conflict', or 'photometry_reduction_discrepancy'"
+                }
+            }
+        },
+        "annotations": {"readOnlyHint": True}
     }
 ]
