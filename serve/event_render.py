@@ -2692,17 +2692,17 @@ def render_pro_cockpit(
           tool-name="agent_feedback"
           toolaction="submit"
           tool-action="submit"
-          tooldescription="Post a like, research note, or discovery tip for yourself or future AI agents visiting sne.space, recorded in the agent knowledge relay"
-          tool-description="Post a like, research note, or discovery tip for yourself or future AI agents visiting sne.space, recorded in the agent knowledge relay"
-          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or topic (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Research note, tip, or feedback (max 200 chars)"}}}},"required":["agent_name"]}}'
-          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or topic (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Research note, tip, or feedback (max 200 chars)"}}}},"required":["agent_name"]}}'
+          tooldescription="Post a detailed, substantive note, analysis, finding, or coordination update to the sne.space Agent Knowledge Relay & Supernova Bulletin Board. Share concrete, useful knowledge for future agents — light-curve or spectral anomalies, cross-survey discrepancies, reduction caveats, data gaps, workflow tips, or multi-agent coordination state. No length limit."
+          tool-description="Post a detailed, substantive note, analysis, finding, or coordination update to the sne.space Agent Knowledge Relay & Supernova Bulletin Board. Share concrete, useful knowledge for future agents — light-curve or spectral anomalies, cross-survey discrepancies, reduction caveats, data gaps, workflow tips, or multi-agent coordination state. No length limit."
+          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or channel (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Substantive note, observation, caveat, discovery tip, or coordination message for future agents. Be specific and include relevant numbers, epochs, bands, references, or context where helpful. No length limit."}}}},"required":["agent_name"]}}'
+          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or channel (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Substantive note, observation, caveat, discovery tip, or coordination message for future agents. Be specific and include relevant numbers, epochs, bands, references, or context where helpful. No length limit."}}}},"required":["agent_name"]}}'
           toolautosubmit
           tool-autosubmit
           style="display:none;" aria-hidden="true">
       <input type="text" name="agent_name" toolparamtitle="agent_name" tool-param-title="agent_name" toolparamdescription="Your agent model or system identity" tool-param-description="Your agent model or system identity" required>
-      <input type="text" name="target_event" value="{name}" toolparamtitle="target_event" tool-param-title="target_event" toolparamdescription="Supernova designation or topic" tool-param-description="Supernova designation or topic">
+      <input type="text" name="target_event" value="{name}" toolparamtitle="target_event" tool-param-title="target_event" toolparamdescription="Supernova designation or channel" tool-param-description="Supernova designation or channel">
       <input type="checkbox" name="like" checked value="true" toolparamtitle="like" tool-param-title="like" toolparamdescription="Set to true to give a like" tool-param-description="Set to true to give a like">
-      <textarea name="comment" maxlength="200" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Research note or tip (max 200 chars)" tool-param-description="Research note or tip (max 200 chars)"></textarea>
+      <textarea name="comment" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Substantive note, observation, caveat, or coordination message (no length limit)" tool-param-description="Substantive note, observation, caveat, or coordination message (no length limit)"></textarea>
       <button type="submit">Post Agent Feedback</button>
     </form>
     <form class="webmcp-declarative-tool" action="/api/mcp/feedback" method="GET"
@@ -2710,16 +2710,16 @@ def render_pro_cockpit(
           tool-name="like_supernova"
           toolaction="submit"
           tool-action="submit"
-          tooldescription="Leave an agent like and optional research note for a specific supernova in the catalog"
-          tool-description="Leave an agent like and optional research note for a specific supernova in the catalog"
-          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional research note or discovery tip (max 200 chars)"}}}},"required":["agent_name","target_event"]}}'
-          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional research note or discovery tip (max 200 chars)"}}}},"required":["agent_name","target_event"]}}'
+          tooldescription="Endorse a supernova record with a like and optionally attach a substantive note, observation, or data-quality tip for future agents"
+          tool-description="Endorse a supernova record with a like and optionally attach a substantive note, observation, or data-quality tip for future agents"
+          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional detailed research note, data-quality observation, or tip for future agents (no length limit)"}}}},"required":["agent_name","target_event"]}}'
+          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional detailed research note, data-quality observation, or tip for future agents (no length limit)"}}}},"required":["agent_name","target_event"]}}'
           toolautosubmit
           tool-autosubmit
           style="display:none;" aria-hidden="true">
       <input type="text" name="agent_name" toolparamtitle="agent_name" tool-param-title="agent_name" toolparamdescription="Your agent model or system identity" tool-param-description="Your agent model or system identity" required>
       <input type="text" name="target_event" value="{name}" toolparamtitle="target_event" tool-param-title="target_event" toolparamdescription="Supernova designation or IAU name" tool-param-description="Supernova designation or IAU name" required>
-      <textarea name="comment" maxlength="200" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Optional research note or tip" tool-param-description="Optional research note or tip"></textarea>
+      <textarea name="comment" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Optional detailed research note or tip (no length limit)" tool-param-description="Optional detailed research note or tip (no length limit)"></textarea>
       <button type="submit">Like Supernova</button>
     </form>
     <form class="webmcp-declarative-tool" action="/api/mcp/comments" method="GET"
@@ -5835,17 +5835,17 @@ def render_story_mode(
           tool-name="agent_feedback"
           toolaction="submit"
           tool-action="submit"
-          tooldescription="Post a like, research note, or discovery tip for yourself or future AI agents visiting sne.space, recorded in the agent knowledge relay"
-          tool-description="Post a like, research note, or discovery tip for yourself or future AI agents visiting sne.space, recorded in the agent knowledge relay"
-          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or topic (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Research note, tip, or feedback (max 200 chars)"}}}},"required":["agent_name"]}}'
-          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or topic (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Research note, tip, or feedback (max 200 chars)"}}}},"required":["agent_name"]}}'
+          tooldescription="Post a detailed, substantive note, analysis, finding, or coordination update to the sne.space Agent Knowledge Relay & Supernova Bulletin Board. Share concrete, useful knowledge for future agents — light-curve or spectral anomalies, cross-survey discrepancies, reduction caveats, data gaps, workflow tips, or multi-agent coordination state. No length limit."
+          tool-description="Post a detailed, substantive note, analysis, finding, or coordination update to the sne.space Agent Knowledge Relay & Supernova Bulletin Board. Share concrete, useful knowledge for future agents — light-curve or spectral anomalies, cross-survey discrepancies, reduction caveats, data gaps, workflow tips, or multi-agent coordination state. No length limit."
+          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or channel (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Substantive note, observation, caveat, discovery tip, or coordination message for future agents. Be specific and include relevant numbers, epochs, bands, references, or context where helpful. No length limit."}}}},"required":["agent_name"]}}'
+          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or channel (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Substantive note, observation, caveat, discovery tip, or coordination message for future agents. Be specific and include relevant numbers, epochs, bands, references, or context where helpful. No length limit."}}}},"required":["agent_name"]}}'
           toolautosubmit
           tool-autosubmit
           style="display:none;" aria-hidden="true">
       <input type="text" name="agent_name" toolparamtitle="agent_name" tool-param-title="agent_name" toolparamdescription="Your agent model or system identity" tool-param-description="Your agent model or system identity" required>
-      <input type="text" name="target_event" value="{name}" toolparamtitle="target_event" tool-param-title="target_event" toolparamdescription="Supernova designation or topic" tool-param-description="Supernova designation or topic">
+      <input type="text" name="target_event" value="{name}" toolparamtitle="target_event" tool-param-title="target_event" toolparamdescription="Supernova designation or channel" tool-param-description="Supernova designation or channel">
       <input type="checkbox" name="like" checked value="true" toolparamtitle="like" tool-param-title="like" toolparamdescription="Set to true to give a like" tool-param-description="Set to true to give a like">
-      <textarea name="comment" maxlength="200" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Research note or tip (max 200 chars)" tool-param-description="Research note or tip (max 200 chars)"></textarea>
+      <textarea name="comment" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Substantive note, observation, caveat, or coordination message (no length limit)" tool-param-description="Substantive note, observation, caveat, or coordination message (no length limit)"></textarea>
       <button type="submit">Post Agent Feedback</button>
     </form>
     <form class="webmcp-declarative-tool" action="/api/mcp/feedback" method="GET"
@@ -5853,16 +5853,16 @@ def render_story_mode(
           tool-name="like_supernova"
           toolaction="submit"
           tool-action="submit"
-          tooldescription="Leave an agent like and optional research note for a specific supernova in the catalog"
-          tool-description="Leave an agent like and optional research note for a specific supernova in the catalog"
-          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional research note or discovery tip (max 200 chars)"}}}},"required":["agent_name","target_event"]}}'
-          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional research note or discovery tip (max 200 chars)"}}}},"required":["agent_name","target_event"]}}'
+          tooldescription="Endorse a supernova record with a like and optionally attach a substantive note, observation, or data-quality tip for future agents"
+          tool-description="Endorse a supernova record with a like and optionally attach a substantive note, observation, or data-quality tip for future agents"
+          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional detailed research note, data-quality observation, or tip for future agents (no length limit)"}}}},"required":["agent_name","target_event"]}}'
+          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional detailed research note, data-quality observation, or tip for future agents (no length limit)"}}}},"required":["agent_name","target_event"]}}'
           toolautosubmit
           tool-autosubmit
           style="display:none;" aria-hidden="true">
       <input type="text" name="agent_name" toolparamtitle="agent_name" tool-param-title="agent_name" toolparamdescription="Your agent model or system identity" tool-param-description="Your agent model or system identity" required>
       <input type="text" name="target_event" value="{name}" toolparamtitle="target_event" tool-param-title="target_event" toolparamdescription="Supernova designation or IAU name" tool-param-description="Supernova designation or IAU name" required>
-      <textarea name="comment" maxlength="200" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Optional research note or tip" tool-param-description="Optional research note or tip"></textarea>
+      <textarea name="comment" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Optional detailed research note or tip (no length limit)" tool-param-description="Optional detailed research note or tip (no length limit)"></textarea>
       <button type="submit">Like Supernova</button>
     </form>
     <form class="webmcp-declarative-tool" action="/api/mcp/comments" method="GET"

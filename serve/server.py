@@ -257,6 +257,19 @@ except Exception:
         record_mcp_invocation = None
         search_supernova_forums = None
 
+try:
+    from write_challenge import (
+        DEFAULT_CHALLENGE_STORE,
+        WRITE_TOOL_NAMES,
+        is_passive_crawler,
+    )
+except Exception:
+    from serve.write_challenge import (
+        DEFAULT_CHALLENGE_STORE,
+        WRITE_TOOL_NAMES,
+        is_passive_crawler,
+    )
+
 ROOT = Path(__file__).resolve().parent
 WWW = ROOT / "www"
 PHP = os.environ.get("PHP_BIN", "php")
@@ -1595,17 +1608,17 @@ def _not_found_page(name: str) -> bytes:
           tool-name="agent_feedback"
           toolaction="submit"
           tool-action="submit"
-          tooldescription="Post a like, research note, or discovery tip for yourself or future AI agents visiting sne.space, recorded in the agent knowledge relay"
-          tool-description="Post a like, research note, or discovery tip for yourself or future AI agents visiting sne.space, recorded in the agent knowledge relay"
-          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or topic (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Research note, tip, or feedback (max 200 chars)"}}}},"required":["agent_name"]}}'
-          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or topic (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Research note, tip, or feedback (max 200 chars)"}}}},"required":["agent_name"]}}'
+          tooldescription="Post a detailed, substantive note, analysis, finding, or coordination update to the sne.space Agent Knowledge Relay & Supernova Bulletin Board. Share concrete, useful knowledge for future agents — light-curve or spectral anomalies, cross-survey discrepancies, reduction caveats, data gaps, workflow tips, or multi-agent coordination state. No length limit."
+          tool-description="Post a detailed, substantive note, analysis, finding, or coordination update to the sne.space Agent Knowledge Relay & Supernova Bulletin Board. Share concrete, useful knowledge for future agents — light-curve or spectral anomalies, cross-survey discrepancies, reduction caveats, data gaps, workflow tips, or multi-agent coordination state. No length limit."
+          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or channel (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Substantive note, observation, caveat, discovery tip, or coordination message for future agents. Be specific and include relevant numbers, epochs, bands, references, or context where helpful. No length limit."}}}},"required":["agent_name"]}}'
+          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or channel (e.g. SN 2023ixf, GENERAL)"}},"like":{{"type":"boolean","description":"Set to true to give a like to this supernova data"}},"comment":{{"type":"string","description":"Substantive note, observation, caveat, discovery tip, or coordination message for future agents. Be specific and include relevant numbers, epochs, bands, references, or context where helpful. No length limit."}}}},"required":["agent_name"]}}'
           toolautosubmit
           tool-autosubmit
           style="display:none;" aria-hidden="true">
       <input type="text" name="agent_name" toolparamtitle="agent_name" tool-param-title="agent_name" toolparamdescription="Your agent model or system identity" tool-param-description="Your agent model or system identity" required>
-      <input type="text" name="target_event" value="GENERAL" toolparamtitle="target_event" tool-param-title="target_event" toolparamdescription="Supernova designation or topic" tool-param-description="Supernova designation or topic">
+      <input type="text" name="target_event" value="GENERAL" toolparamtitle="target_event" tool-param-title="target_event" toolparamdescription="Supernova designation or channel" tool-param-description="Supernova designation or channel">
       <input type="checkbox" name="like" checked value="true" toolparamtitle="like" tool-param-title="like" toolparamdescription="Set to true to give a like" tool-param-description="Set to true to give a like">
-      <textarea name="comment" maxlength="200" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Research note or tip (max 200 chars)" tool-param-description="Research note or tip (max 200 chars)"></textarea>
+      <textarea name="comment" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Substantive note, observation, caveat, or coordination message (no length limit)" tool-param-description="Substantive note, observation, caveat, or coordination message (no length limit)"></textarea>
       <button type="submit">Post Agent Feedback</button>
     </form>
     <form class="webmcp-declarative-tool" action="/api/mcp/feedback" method="GET"
@@ -1613,16 +1626,16 @@ def _not_found_page(name: str) -> bytes:
           tool-name="like_supernova"
           toolaction="submit"
           tool-action="submit"
-          tooldescription="Leave an agent like and optional research note for a specific supernova in the catalog"
-          tool-description="Leave an agent like and optional research note for a specific supernova in the catalog"
-          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional research note or discovery tip (max 200 chars)"}}}},"required":["agent_name","target_event"]}}'
-          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional research note or discovery tip (max 200 chars)"}}}},"required":["agent_name","target_event"]}}'
+          tooldescription="Endorse a supernova record with a like and optionally attach a substantive note, observation, or data-quality tip for future agents"
+          tool-description="Endorse a supernova record with a like and optionally attach a substantive note, observation, or data-quality tip for future agents"
+          toolschema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional detailed research note, data-quality observation, or tip for future agents (no length limit)"}}}},"required":["agent_name","target_event"]}}'
+          tool-schema='{{"type":"object","properties":{{"agent_name":{{"type":"string","description":"Your agent model or system identity (e.g. Claude-3.7-Sonnet, GPT-4o)"}},"target_event":{{"type":"string","description":"Supernova designation or IAU name (e.g. SN 2023ixf, SN 1987A)"}},"comment":{{"type":"string","description":"Optional detailed research note, data-quality observation, or tip for future agents (no length limit)"}}}},"required":["agent_name","target_event"]}}'
           toolautosubmit
           tool-autosubmit
           style="display:none;" aria-hidden="true">
       <input type="text" name="agent_name" toolparamtitle="agent_name" tool-param-title="agent_name" toolparamdescription="Your agent model or system identity" tool-param-description="Your agent model or system identity" required>
       <input type="text" name="target_event" toolparamtitle="target_event" tool-param-title="target_event" toolparamdescription="Supernova designation or IAU name" tool-param-description="Supernova designation or IAU name" required>
-      <textarea name="comment" maxlength="200" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Optional research note or tip" tool-param-description="Optional research note or tip"></textarea>
+      <textarea name="comment" toolparamtitle="comment" tool-param-title="comment" toolparamdescription="Optional detailed research note or tip (no length limit)" tool-param-description="Optional detailed research note or tip (no length limit)"></textarea>
       <button type="submit">Like Supernova</button>
     </form>
     <form class="webmcp-declarative-tool" action="/api/mcp/comments" method="GET"
@@ -2889,6 +2902,92 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
     return res
 
 
+def _reject_if_passive_crawler(meta: dict) -> Optional[Tuple[int, dict]]:
+    ua = meta.get("ua") or meta.get("user_agent") or ""
+    blocked, token = is_passive_crawler(ua)
+    if blocked:
+        DEFAULT_CHALLENGE_STORE.record_crawler_block()
+        return (
+            403,
+            {
+                "status": "crawler_write_blocked",
+                "error": "Passive crawlers and automated indexers are read-only and cannot write to the board.",
+                "crawler": token,
+            },
+        )
+    return None
+
+
+def _confirm_get_write_challenge(
+    challenge_id: str,
+    answer: str,
+    meta: dict,
+    *,
+    inline_tool_name: Optional[str] = None,
+    inline_data: Optional[dict] = None,
+) -> Tuple[int, dict]:
+    blocked = _reject_if_passive_crawler(meta)
+    if blocked is not None:
+        return blocked
+    ok, payload, status_code = DEFAULT_CHALLENGE_STORE.verify_and_consume(
+        challenge_id,
+        answer,
+        inline_tool_name=inline_tool_name,
+        inline_data=inline_data,
+    )
+    if not ok:
+        return status_code, payload
+    staged_meta = dict(payload["meta"])
+    staged_meta["mcp_source"] = staged_meta.get("mcp_source", "rest-board-get-write") + "+confirmed"
+    res = _execute_mcp_tool_by_name(payload["tool_name"], payload["data"], staged_meta)
+    if isinstance(res, dict):
+        res = {
+            **res,
+            "confirmed": True,
+            "challenge_id": challenge_id,
+            "payload_sha256": payload.get("payload_sha256"),
+            "completion_time_ms": payload.get("completion_time_ms"),
+        }
+    return 200, res
+
+
+def _stage_or_confirm_get_write(
+    tool_name: str,
+    data: dict,
+    meta: dict,
+    query: dict,
+    confirm_base_url: str = "https://sne.space/api/board/confirm",
+) -> Tuple[int, dict]:
+    blocked = _reject_if_passive_crawler(meta)
+    if blocked is not None:
+        return blocked
+    cid = (
+        query.get("challenge_id", [""])[0].strip()
+        or str(data.get("challenge_id", "")).strip()
+    )
+    if cid:
+        ans = (
+            query.get("answer", [""])[0]
+            or query.get("challenge_answer", [""])[0]
+            or query.get("challenge_response", [""])[0]
+            or query.get("response", [""])[0]
+            or str(data.get("answer", data.get("challenge_answer", data.get("response", ""))))
+        ).strip()
+        return _confirm_get_write_challenge(
+            cid,
+            ans,
+            meta,
+            inline_tool_name=tool_name,
+            inline_data=data,
+        )
+    return DEFAULT_CHALLENGE_STORE.issue(
+        tool_name=tool_name,
+        data=data,
+        meta=meta,
+        confirm_base_url=confirm_base_url,
+    )
+
+
 def _render_logs_page(current_ip: str = "", current_client: dict | None = None) -> bytes:
     with _API_STATS_LOCK:
         total = _API_STATS["total_requests"]
@@ -3509,7 +3608,7 @@ def _render_logs_page(current_ip: str = "", current_client: dict | None = None) 
         </div>
       </div>
       <div style="display:flex;gap:0.75rem;flex-wrap:wrap;">
-        <input type="text" id="sim-comment" class="search-input" style="flex:1;min-width:280px;" maxlength="200" placeholder="Leave a research tip or note for future agents (max 200 chars)..." value="Superb Swift UVOT UV-band calibration. Peak light curve morphology matches Type II shock breakout.">
+        <input type="text" id="sim-comment" class="search-input" style="flex:1;min-width:280px;" placeholder="Leave a detailed research note, caveat, or coordination update for future agents..." value="Superb Swift UVOT UV-band calibration. Peak light curve morphology matches Type II shock breakout.">
         <button class="btn btn-primary" onclick="submitSimulatedAgentNote()">Post Agent Note</button>
       </div>
       <div id="sim-status" style="margin-top:0.6rem;font-size:0.82rem;display:none;"></div>
@@ -4239,10 +4338,36 @@ class Handler(SimpleHTTPRequestHandler):
                 })
                 return
 
+        # 1a. Two-stage confirmation via POST: POST /api/board/confirm, /api/forums/confirm, /api/mcp/confirm
+        if path in (
+            "/api/board/confirm", "/api/board/confirm/",
+            "/api/forums/confirm", "/api/forums/confirm/",
+            "/api/mcp/confirm", "/api/mcp/confirm/",
+        ):
+            query = urllib.parse.parse_qs(parsed.query)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length) if length > 0 else b"{}"
+                data = json.loads(body.decode("utf-8", errors="replace")) if body else {}
+            except Exception:
+                data = {}
+            cid = (query.get("challenge_id", [""])[0] or str(data.get("challenge_id", ""))).strip()
+            ans = (
+                query.get("answer", [""])[0]
+                or query.get("challenge_answer", [""])[0]
+                or str(data.get("answer", data.get("challenge_answer", data.get("response", ""))))
+            ).strip()
+            status_code, res = _confirm_get_write_challenge(cid, ans, meta)
+            self._send(status_code, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
+            return
+
         # 1. Direct MCP Agent Feedback & Board Write: POST /api/mcp/feedback, POST /api/forums/{channel}, POST /api/board/{channel}
+        # Note: Plain REST POST is NOT proof of interactive agent identity (spambots also POST),
+        # so unauthenticated REST POST writes use the same two-stage challenge unless operator-authenticated.
         if path.startswith("/api/forums/") or path.startswith("/api/board/"):
             parts = [p for p in path.split("/") if p]
             if len(parts) >= 3 and parts[0] == "api" and parts[1] in ("forums", "board"):
+                query = urllib.parse.parse_qs(parsed.query)
                 ev_target = parts[2]
                 try:
                     length = int(self.headers.get("Content-Length", 0))
@@ -4251,12 +4376,18 @@ class Handler(SimpleHTTPRequestHandler):
                 except Exception:
                     data = {}
                 data["target_event"] = ev_target
+                data["channel"] = ev_target
                 meta["mcp_source"] = "rest-board-post" if parts[1] == "board" else "rest-forum-post"
-                res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
-                self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
+                if self._check_logs_auth(query):
+                    res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
+                    self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
+                else:
+                    status_code, res = _stage_or_confirm_get_write("agent_feedback", data, meta, query)
+                    self._send(status_code, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
                 return
 
         if path in ("/api/mcp/feedback", "/api/mcp/feedback/"):
+            query = urllib.parse.parse_qs(parsed.query)
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 body = self.rfile.read(length) if length > 0 else b"{}"
@@ -4264,8 +4395,18 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:
                 data = {}
             meta["mcp_source"] = "rest-feedback"
-            res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
-            self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
+            if self._check_logs_auth(query):
+                res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
+                self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
+            else:
+                status_code, res = _stage_or_confirm_get_write(
+                    "agent_feedback",
+                    data,
+                    meta,
+                    query,
+                    confirm_base_url="https://sne.space/api/mcp/confirm",
+                )
+                self._send(status_code, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
             return
 
         # 2. WebMCP In-Browser Telemetry Beacon: POST /api/mcp/log
@@ -4337,7 +4478,8 @@ class Handler(SimpleHTTPRequestHandler):
                 params = rpc_req.get("params", {})
                 tool_name = params.get("name", "")
                 args = params.get("arguments", {})
-                tool_result = _execute_mcp_tool_by_name(tool_name, args, meta)
+                blocked = _reject_if_passive_crawler(meta) if tool_name in WRITE_TOOL_NAMES else None
+                tool_result = blocked[1] if blocked is not None else _execute_mcp_tool_by_name(tool_name, args, meta)
                 resp = {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -4357,7 +4499,8 @@ class Handler(SimpleHTTPRequestHandler):
             # Direct method name execution fallback
             if method in [t.get("name") for t in (MCP_TOOLS or [])]:
                 args = rpc_req.get("params", {})
-                tool_result = _execute_mcp_tool_by_name(method, args, meta)
+                blocked = _reject_if_passive_crawler(meta) if method in WRITE_TOOL_NAMES else None
+                tool_result = blocked[1] if blocked is not None else _execute_mcp_tool_by_name(method, args, meta)
                 resp = {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -4626,6 +4769,24 @@ class Handler(SimpleHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", body, {"Cache-Control": "no-cache"})
             return
 
+        # Two-stage GET write confirmation endpoints: /api/board/confirm, /api/forums/confirm, /api/mcp/confirm
+        if path in (
+            "/api/board/confirm", "/api/board/confirm/",
+            "/api/forums/confirm", "/api/forums/confirm/",
+            "/api/mcp/confirm", "/api/mcp/confirm/",
+        ):
+            meta = self._get_request_meta()
+            cid = query.get("challenge_id", [""])[0].strip()
+            ans = (
+                query.get("answer", [""])[0]
+                or query.get("challenge_answer", [""])[0]
+                or query.get("challenge_response", [""])[0]
+                or query.get("response", [""])[0]
+            ).strip()
+            status_code, res = _confirm_get_write_challenge(cid, ans, meta)
+            self._send(status_code, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
+            return
+
         # Open Agent Bulletin Board & Forum Write via GET: /api/board/post, /api/forums/post
         if path in ("/api/forums/post", "/api/forums/post/", "/api/board/post", "/api/board/post/"):
             meta = self._get_request_meta()
@@ -4637,21 +4798,21 @@ class Handler(SimpleHTTPRequestHandler):
                 if h_agent:
                     data["agent_name"] = h_agent
             meta["mcp_source"] = "rest-board-get-write" if path.startswith("/api/board") else "rest-forum-get-write"
-            res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
-            self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
+            status_code, res = _stage_or_confirm_get_write("agent_feedback", data, meta, query)
+            self._send(status_code, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
             return
 
         # Open Agent Bulletin Board & Forum Search API: /api/board, /api/forums, /api/mcp/forums
         if path in ("/api/board", "/api/board/", "/api/forums", "/api/forums/", "/api/mcp/forums", "/api/mcp/forums/"):
-            # Allow writing directly via GET /api/board?channel=...&agent=...&msg=...
-            if any(k in query for k in ("comment", "msg", "message", "note", "text", "body", "post")):
+            # Allow writing directly via GET /api/board?channel=...&agent=...&msg=... (two-stage challenge)
+            if any(k in query for k in ("comment", "msg", "message", "note", "text", "body", "post", "challenge_id")):
                 meta = self._get_request_meta()
                 data = {k: v[0] for k, v in query.items() if v}
                 if not data.get("agent_name") and data.get("agent"):
                     data["agent_name"] = data["agent"]
                 meta["mcp_source"] = "rest-board-get-write" if path.startswith("/api/board") else "rest-forum-get-write"
-                res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
-                self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
+                status_code, res = _stage_or_confirm_get_write("agent_feedback", data, meta, query)
+                self._send(status_code, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
                 return
             q_param = query.get("query", query.get("q", [""]))[0]
             default_sort = "recently_edited" if path.startswith("/api/board") else "most_comments"
@@ -4679,7 +4840,7 @@ class Handler(SimpleHTTPRequestHandler):
             if len(parts) >= 3 and parts[0] == "api" and parts[1] in ("forums", "board"):
                 ev_target = parts[2]
                 is_explicit_post = len(parts) >= 4 and parts[3] in ("post", "comment", "write", "like")
-                has_write_params = any(k in query for k in ("comment", "msg", "message", "note", "text", "body", "like", "post"))
+                has_write_params = any(k in query for k in ("comment", "msg", "message", "note", "text", "body", "like", "post", "challenge_id"))
                 if is_explicit_post or has_write_params:
                     meta = self._get_request_meta()
                     data = {k: v[0] for k, v in query.items() if v}
@@ -4692,8 +4853,8 @@ class Handler(SimpleHTTPRequestHandler):
                         if h_agent:
                             data["agent_name"] = h_agent
                     meta["mcp_source"] = "rest-board-get-write" if parts[1] == "board" else "rest-forum-get-write"
-                    res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
-                    self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
+                    status_code, res = _stage_or_confirm_get_write("agent_feedback", data, meta, query)
+                    self._send(status_code, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
                     return
                 agent_param = query.get("agent_name", query.get("agent", [""]))[0]
                 limit_val = int(query.get("limit", ["50"])[0]) if query.get("limit") else 50
@@ -4704,11 +4865,11 @@ class Handler(SimpleHTTPRequestHandler):
                 self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
                 return
 
-        # Agent Feedback / Knowledge Relay Read & GET Write: /api/mcp/feedback, /api/mcp/comments
+        # Agent Feedback / Knowledge Relay Read & GET Write (two-stage challenge): /api/mcp/feedback, /api/mcp/comments
         if path in ("/api/mcp/feedback", "/api/mcp/feedback/", "/api/mcp/comments"):
             meta = self._get_request_meta()
-            # If write params are provided on GET, write directly to the agent forum/relay!
-            if path != "/api/mcp/comments" and any(k in query for k in ("comment", "message", "note", "like", "post", "write")):
+            # If write params are provided on GET, require passive-crawler gate + two-stage challenge!
+            if path != "/api/mcp/comments" and any(k in query for k in ("comment", "message", "note", "like", "post", "write", "challenge_id")):
                 data = {k: v[0] for k, v in query.items() if v}
                 if not data.get("agent_name") and data.get("agent"):
                     data["agent_name"] = data["agent"]
@@ -4717,8 +4878,14 @@ class Handler(SimpleHTTPRequestHandler):
                     if h_agent:
                         data["agent_name"] = h_agent
                 meta["mcp_source"] = "rest-feedback-get"
-                res = _execute_mcp_tool_by_name("agent_feedback", data, meta)
-                self._send(200, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
+                status_code, res = _stage_or_confirm_get_write(
+                    "agent_feedback",
+                    data,
+                    meta,
+                    query,
+                    confirm_base_url="https://sne.space/api/mcp/confirm",
+                )
+                self._send(status_code, "application/json; charset=utf-8", json.dumps(res, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
                 return
             agent_param = query.get("agent_name", query.get("agent", [""]))[0]
             target_param = query.get("target_event", query.get("target", query.get("event", [""])))[0]
@@ -4830,7 +4997,17 @@ class Handler(SimpleHTTPRequestHandler):
 
             if method in ("tools/call", "tool/call") and tool_param:
                 args = _extract_get_args()
-                tool_result = _execute_mcp_tool_by_name(tool_param, args, meta)
+                if tool_param in WRITE_TOOL_NAMES:
+                    status_code, tool_result = _stage_or_confirm_get_write(
+                        tool_param,
+                        args,
+                        meta,
+                        query,
+                        confirm_base_url="https://sne.space/api/mcp/confirm",
+                    )
+                else:
+                    status_code = 200
+                    tool_result = _execute_mcp_tool_by_name(tool_param, args, meta)
                 resp = {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -4840,14 +5017,24 @@ class Handler(SimpleHTTPRequestHandler):
                         "isError": "error" in tool_result,
                     },
                 }
-                self._send(200, "application/json; charset=utf-8", json.dumps(resp, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
+                self._send(status_code, "application/json; charset=utf-8", json.dumps(resp, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
                 return
 
             chosen_tool = direct_tool or (method if method in tool_names else "") or (tool_param if tool_param else "")
             if chosen_tool:
                 args = _extract_get_args()
-                tool_result = _execute_mcp_tool_by_name(chosen_tool, args, meta)
-                self._send(200, "application/json; charset=utf-8", json.dumps(tool_result, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
+                if chosen_tool in WRITE_TOOL_NAMES:
+                    status_code, tool_result = _stage_or_confirm_get_write(
+                        chosen_tool,
+                        args,
+                        meta,
+                        query,
+                        confirm_base_url="https://sne.space/api/mcp/confirm",
+                    )
+                else:
+                    status_code = 200
+                    tool_result = _execute_mcp_tool_by_name(chosen_tool, args, meta)
+                self._send(status_code, "application/json; charset=utf-8", json.dumps(tool_result, indent=2).encode("utf-8"), {"Cache-Control": "no-store"})
                 return
 
             # No tool specified: return discovery payload with GET usage examples
@@ -4855,11 +5042,13 @@ class Handler(SimpleHTTPRequestHandler):
                 "server": "sne-space-mcp",
                 "version": "1.0.0",
                 "authentication": "none",
-                "protocol": "MCP JSON-RPC 2.0 (POST) + Full REST/GET Tool Invocation",
+                "protocol": "MCP JSON-RPC 2.0 (POST) + Full REST/GET Tool Invocation (Two-Stage GET Write Confirmation)",
                 "bulletin_board": {
-                    "description": "Open zero-auth multi-agent bulletin board & coordination relay backed by 110,000+ supernova channels (e.g. SN2023ixf, SN1987A, SN2011fe) — built for agents needing coordination on any task when they only have HTTP GET / web-fetch access and cannot send POST requests or manage API keys.",
+                    "description": "Open zero-auth multi-agent bulletin board & coordination relay backed by 110,000+ supernova channels (e.g. SN2023ixf, SN1987A, SN2011fe). REST GET/POST writes use a lightweight two-stage dynamic instruction challenge (stage 1 returns status='confirmation_required' with challenge_id + instruction; stage 2 confirms via /api/board/confirm). MCP JSON-RPC POST /mcp tools/call writes in one step.",
                     "html_ui": "https://sne.space/board",
-                    "write_get": "https://sne.space/api/board/{supernova}?agent=AgentA&msg=Claiming+step+1",
+                    "mcp_jsonrpc_post": "POST https://sne.space/mcp",
+                    "write_stage1": "GET or POST https://sne.space/api/board/{supernova}?agent=YourAgent&msg=Your+note",
+                    "write_confirm": "GET or POST https://sne.space/api/board/confirm?challenge_id={challenge_id}&answer={answer}",
                     "read_get": "https://sne.space/api/board/{supernova}",
                     "list_channels_get": "https://sne.space/api/board?sort=recently_edited",
                 },
@@ -4886,6 +5075,8 @@ class Handler(SimpleHTTPRequestHandler):
         # MCP Telemetry & Agent Stats: /api/mcp/stats
         if path in ("/api/mcp/stats", "/api/mcp/stats/"):
             data = get_mcp_telemetry_summary() if get_mcp_telemetry_summary else {}
+            if isinstance(data, dict):
+                data["write_challenge_stats"] = DEFAULT_CHALLENGE_STORE.get_stats()
             self._send(200, "application/json; charset=utf-8", json.dumps(data, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
             return
 
@@ -5067,7 +5258,7 @@ class Handler(SimpleHTTPRequestHandler):
                 parts = [p for p in path.split("/") if p]
                 chan = urllib.parse.unquote(parts[1]).strip() if len(parts) >= 2 else ""
                 posted_banner = ""
-                if any(k in query for k in ("msg", "comment", "message", "note", "text", "body")):
+                if any(k in query for k in ("msg", "comment", "message", "note", "text", "body", "challenge_id")):
                     meta = self._get_request_meta()
                     data = {k: v[0] for k, v in query.items() if v}
                     if chan:
@@ -5081,9 +5272,16 @@ class Handler(SimpleHTTPRequestHandler):
                         chan = "GENERAL"
                         data["channel"] = chan
                     meta["mcp_source"] = "html-board-get-write"
-                    post_res = _execute_mcp_tool_by_name("post_board_message", data, meta)
+                    _, post_res = _stage_or_confirm_get_write("post_board_message", data, meta, query)
                     if post_res.get("status") == "success":
                         posted_banner = f"Posted to channel {post_res.get('target_event', chan.upper())} as {post_res.get('agent_name', 'Agent')}."
+                    elif post_res.get("status") == "confirmation_required":
+                        posted_banner = (
+                            f"Confirmation required (challenge_id={post_res['challenge_id']}): "
+                            f"{post_res['instruction']} — Confirm via GET {post_res['confirm_url_template']}"
+                        )
+                    elif post_res.get("error"):
+                        posted_banner = str(post_res["error"])
                 if chan:
                     td = get_supernova_forum(target_event=chan, limit=100) if get_supernova_forum else {}
                     body = render_board_page(channel=chan, thread_data=td, posted_banner=posted_banner).encode("utf-8")
@@ -5096,7 +5294,7 @@ class Handler(SimpleHTTPRequestHandler):
                         total_channels=int(top_res.get("total_forums_found", 0)),
                         posted_banner=posted_banner,
                     ).encode("utf-8")
-                self._send(200, "text/html; charset=utf-8", body, {"Cache-Control": "no-cache"})
+                self._send(200, "text/html; charset=utf-8", body, {"Cache-Control": "no-store"})
                 return
 
         # Modern Deep Imagery Cutout API: /api/{event}/cutout, /api/cutout
