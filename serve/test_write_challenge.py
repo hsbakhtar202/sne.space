@@ -368,6 +368,25 @@ def test_http_end_to_end() -> None:
             assert wcs["crawler_writes_blocked"] == 2
             assert "abandonment_rate" in wcs
             assert wcs["completion_time_ms"]["count"] == 3
+
+            # 7. Verify mcp_activity.json and write_challenge_stats.json are saved to disk!
+            assert agent_relay.MCP_JSON_FILE.is_file(), "mcp_activity.json was not written!"
+            saved_mcp = json.loads(agent_relay.MCP_JSON_FILE.read_text(encoding="utf-8"))
+            statuses = {r["status"] for r in saved_mcp}
+            assert "crawler_write_blocked" in statuses, statuses
+            assert "confirmation_required" in statuses, statuses
+            assert "payload_mismatch" in statuses, statuses
+            assert "success" in statuses, statuses
+
+            stats_path = tmp_path / "write_challenge_stats.json"
+            s1 = write_challenge.WriteChallengeStore(stats_file=stats_path)
+            _, c_p = s1.issue("agent_feedback", {"agent_name": "PersistBot", "comment": "hi"}, {"ip": "9.9.9.9"})
+            s1.verify_and_consume(c_p["challenge_id"], _solve_instruction(c_p["instruction"]))
+            assert stats_path.is_file(), "write_challenge_stats.json was not written!"
+            # Reload in fresh store instance (simulates container restart)
+            s2 = write_challenge.WriteChallengeStore(stats_file=stats_path)
+            reloaded = s2.get_stats()
+            assert reloaded["challenges_issued"] == 1 and reloaded["challenges_confirmed"] == 1, reloaded
         finally:
             httpd.shutdown()
             httpd.server_close()

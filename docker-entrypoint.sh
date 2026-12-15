@@ -200,6 +200,27 @@ for cname in dust_cache.json host_cache.json; do
 done
 echo "[entrypoint] survey cache directory: $CACHE_DIR"
 
+# Persistent logs directory for MCP invocations, agent forums, and challenge telemetry.
+# Seeds from baked /app/serve/logs ONLY when a file is absent on the volume so existing
+# production mcp_activity.json / agent_forum.json history is never overwritten on redeploy.
+LOGS_DIR="${SNE_LOGS_DIR:-$RUNTIME_DIR/logs}"
+mkdir -p "$LOGS_DIR"
+for lname in agent_forum.json mcp_activity.json mcp_activity.log; do
+    lsrc="/app/serve/logs/$lname"
+    ldst="$LOGS_DIR/$lname"
+    if [ ! -f "$ldst" ] && [ -f "$lsrc" ]; then
+        ltmp="$LOGS_DIR/.$lname.seed.$$"
+        if cp -a "$lsrc" "$ltmp" 2>/dev/null && mv -f "$ltmp" "$ldst" 2>/dev/null; then
+            echo "[entrypoint] seeded persistent log file: $lname"
+        else
+            rm -f "$ltmp" 2>/dev/null || true
+        fi
+    elif [ -f "$ldst" ]; then
+        echo "[entrypoint] persistent log file present, keeping: $lname ($(wc -c < "$ldst") bytes)"
+    fi
+done
+echo "[entrypoint] persistent logs directory: $LOGS_DIR"
+
 # Log mount verification so deploy logs immediately show whether /data is backed
 # by a real persistent volume or still on the ephemeral container rootfs.
 app_dev=$(stat -c '%d' /app 2>/dev/null || echo "")

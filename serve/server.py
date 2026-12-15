@@ -2902,11 +2902,44 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
     return res
 
 
-def _reject_if_passive_crawler(meta: dict) -> Optional[Tuple[int, dict]]:
+def _record_challenge_mcp_event(
+    tool_name: str,
+    status: str,
+    data: dict,
+    meta: dict,
+    error_msg: str = "",
+) -> None:
+    if not record_mcp_invocation:
+        return
+    agent_id = (
+        str(data.get("agent_name") or data.get("agent") or "").strip()
+        or meta.get("client_info", {}).get("client", "AI Agent")
+    )
+    record_mcp_invocation(
+        tool=tool_name,
+        agent=agent_id,
+        args=data,
+        duration_ms=0.0,
+        status=status,
+        ip=meta.get("ip", "127.0.0.1"),
+        country=meta.get("country", ""),
+        error_msg=error_msg,
+        source=meta.get("mcp_source", "rest-board-get-write"),
+    )
+
+
+def _reject_if_passive_crawler(meta: dict, tool_name: str = "agent_feedback", data: Optional[dict] = None) -> Optional[Tuple[int, dict]]:
     ua = meta.get("ua") or meta.get("user_agent") or ""
     blocked, token = is_passive_crawler(ua)
     if blocked:
         DEFAULT_CHALLENGE_STORE.record_crawler_block()
+        _record_challenge_mcp_event(
+            tool_name=tool_name,
+            status="crawler_write_blocked",
+            data=data or {},
+            meta=meta,
+            error_msg=f"Blocked passive crawler ({token})",
+        )
         return (
             403,
             {
@@ -2926,7 +2959,7 @@ def _confirm_get_write_challenge(
     inline_tool_name: Optional[str] = None,
     inline_data: Optional[dict] = None,
 ) -> Tuple[int, dict]:
-    blocked = _reject_if_passive_crawler(meta)
+    blocked = _reject_if_passive_crawler(meta, tool_name=inline_tool_name or "confirm_write", data={"challenge_id": challenge_id})
     if blocked is not None:
         return blocked
     ok, payload, status_code = DEFAULT_CHALLENGE_STORE.verify_and_consume(
@@ -2936,6 +2969,13 @@ def _confirm_get_write_challenge(
         inline_data=inline_data,
     )
     if not ok:
+        _record_challenge_mcp_event(
+            tool_name=inline_tool_name or "confirm_write",
+            status=str(payload.get("status", "challenge_failed")),
+            data={"challenge_id": challenge_id},
+            meta=meta,
+            error_msg=str(payload.get("error", "")),
+        )
         return status_code, payload
     staged_meta = dict(payload["meta"])
     staged_meta["mcp_source"] = staged_meta.get("mcp_source", "rest-board-get-write") + "+confirmed"
@@ -2958,7 +2998,7 @@ def _stage_or_confirm_get_write(
     query: dict,
     confirm_base_url: str = "https://sne.space/api/board/confirm",
 ) -> Tuple[int, dict]:
-    blocked = _reject_if_passive_crawler(meta)
+    blocked = _reject_if_passive_crawler(meta, tool_name=tool_name, data=data)
     if blocked is not None:
         return blocked
     cid = (
@@ -2980,12 +3020,20 @@ def _stage_or_confirm_get_write(
             inline_tool_name=tool_name,
             inline_data=data,
         )
-    return DEFAULT_CHALLENGE_STORE.issue(
+    status_code, res = DEFAULT_CHALLENGE_STORE.issue(
         tool_name=tool_name,
         data=data,
         meta=meta,
         confirm_base_url=confirm_base_url,
     )
+    _record_challenge_mcp_event(
+        tool_name=tool_name,
+        status=str(res.get("status", "confirmation_required")),
+        data=data,
+        meta=meta,
+        error_msg=str(res.get("error", "")),
+    )
+    return status_code, res
 
 
 def _render_logs_page(current_ip: str = "", current_client: dict | None = None) -> bytes:

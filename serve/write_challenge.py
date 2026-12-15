@@ -22,6 +22,8 @@ import collections
 import copy
 import hashlib
 import json
+import os
+from pathlib import Path
 import secrets
 import threading
 import time
@@ -243,6 +245,7 @@ class WriteChallengeStore:
         per_client_max_issued: int = 12,
         per_client_max_pending: int = 5,
         clock: Callable[[], float] = time.monotonic,
+        stats_file: Optional[Path] = None,
     ) -> None:
         self.ttl_seconds = max(10, int(ttl_seconds))
         self.max_pending = max(10, int(max_pending))
@@ -251,6 +254,7 @@ class WriteChallengeStore:
         self.per_client_max_issued = max(1, int(per_client_max_issued))
         self.per_client_max_pending = max(1, int(per_client_max_pending))
         self._clock = clock
+        self._stats_file = Path(stats_file) if stats_file is not None else None
         self._lock = threading.Lock()
         self._pending: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
         self._client_issue_times: Dict[str, collections.deque] = {}
@@ -265,10 +269,55 @@ class WriteChallengeStore:
             "crawler_writes_blocked": 0,
         }
         self._completion_ms: collections.deque = collections.deque(maxlen=200)
+        self._load_persisted_stats()
+
+    def _load_persisted_stats(self) -> None:
+        if self._stats_file is None or not self._stats_file.is_file():
+            return
+        try:
+            raw = json.loads(self._stats_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                for k in list(self._stats.keys()):
+                    if isinstance(raw.get(k), int):
+                        self._stats[k] = raw[k]
+                recent = (raw.get("completion_time_ms") or {}).get("recent")
+                if isinstance(recent, list):
+                    for v in recent[-200:]:
+                        if isinstance(v, (int, float)):
+                            self._completion_ms.append(float(v))
+        except Exception:
+            pass
+
+    def _persist_stats_locked(self) -> None:
+        if self._stats_file is None:
+            return
+        try:
+            self._stats_file.parent.mkdir(parents=True, exist_ok=True)
+            samples = list(self._completion_ms)
+            issued = self._stats["challenges_issued"]
+            confirmed = self._stats["challenges_confirmed"]
+            payload = {
+                **self._stats,
+                "confirmation_rate": round(confirmed / issued, 4) if issued else 0.0,
+                "abandonment_rate": round(self._stats["challenges_expired"] / issued, 4) if issued else 0.0,
+                "completion_time_ms": {
+                    "count": len(samples),
+                    "avg": round(sum(samples) / len(samples), 2) if samples else None,
+                    "min": min(samples) if samples else None,
+                    "max": max(samples) if samples else None,
+                    "recent": samples[-50:],
+                },
+            }
+            tmp = self._stats_file.with_name(f".{self._stats_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp, self._stats_file)
+        except Exception:
+            pass
 
     def record_crawler_block(self) -> None:
         with self._lock:
             self._stats["crawler_writes_blocked"] += 1
+            self._persist_stats_locked()
 
     def _evict_locked(self, now: float, *, reserve_slot: bool = False) -> None:
         expired_ids = [
@@ -278,6 +327,8 @@ class WriteChallengeStore:
         for cid in expired_ids:
             self._pending.pop(cid, None)
             self._stats["challenges_expired"] += 1
+        if expired_ids:
+            self._persist_stats_locked()
         cap = (self.max_pending - 1) if reserve_slot else self.max_pending
         while len(self._pending) > cap:
             self._pending.popitem(last=False)
@@ -319,6 +370,7 @@ class WriteChallengeStore:
             if len(dq) >= self.per_client_max_issued:
                 retry_after = max(1, int(self.per_client_window_seconds - (now - dq[0])) + 1)
                 self._stats["challenges_rate_limited"] += 1
+                self._persist_stats_locked()
                 return (
                     429,
                     {
@@ -336,6 +388,7 @@ class WriteChallengeStore:
             client_pending = sum(1 for e in self._pending.values() if e["client_key"] == client_key)
             if client_pending >= self.per_client_max_pending:
                 self._stats["challenges_rate_limited"] += 1
+                self._persist_stats_locked()
                 return (
                     429,
                     {
@@ -365,6 +418,7 @@ class WriteChallengeStore:
             self._pending[challenge_id] = entry
             dq.append(now)
             self._stats["challenges_issued"] += 1
+            self._persist_stats_locked()
 
         return (
             200,
@@ -421,6 +475,7 @@ class WriteChallengeStore:
             if entry["expires_at"] <= now:
                 self._pending.pop(cid, None)
                 self._stats["challenges_expired"] += 1
+                self._persist_stats_locked()
                 return (
                     False,
                     {
@@ -440,6 +495,7 @@ class WriteChallengeStore:
                     _, inline_hash = _canonical_payload_fingerprint(inline_tool_name, inline_data)
                     if inline_hash != entry["payload_sha256"]:
                         self._stats["challenges_payload_mismatch"] += 1
+                        self._persist_stats_locked()
                         return (
                             False,
                             {
@@ -468,6 +524,7 @@ class WriteChallengeStore:
                 completion_ms = round(max(0.0, (now - consumed["created_at"]) * 1000.0), 2)
                 self._stats["challenges_confirmed"] += 1
                 self._completion_ms.append(completion_ms)
+                self._persist_stats_locked()
                 return (
                     True,
                     {
@@ -486,6 +543,7 @@ class WriteChallengeStore:
             if remaining <= 0:
                 self._pending.pop(cid, None)
                 self._stats["challenges_failed_max_attempts"] += 1
+                self._persist_stats_locked()
                 return (
                     False,
                     {
@@ -495,6 +553,7 @@ class WriteChallengeStore:
                     403,
                 )
 
+            self._persist_stats_locked()
             return (
                 False,
                 {
@@ -534,5 +593,19 @@ class WriteChallengeStore:
             }
 
 
-# Shared module-level store used by serve/server.py
-DEFAULT_CHALLENGE_STORE = WriteChallengeStore()
+try:
+    from data_paths import resolve_logs_dir as _resolve_logs_dir
+except Exception:
+    try:
+        from serve.data_paths import resolve_logs_dir as _resolve_logs_dir
+    except Exception:
+        _resolve_logs_dir = None
+
+_DEFAULT_STATS_FILE = (
+    (_resolve_logs_dir() / "write_challenge_stats.json")
+    if _resolve_logs_dir is not None
+    else (Path(__file__).resolve().parent / "logs" / "write_challenge_stats.json")
+)
+
+# Shared module-level store used by serve/server.py (persists behavioral telemetry on volume)
+DEFAULT_CHALLENGE_STORE = WriteChallengeStore(stats_file=_DEFAULT_STATS_FILE)

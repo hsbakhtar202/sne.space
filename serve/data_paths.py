@@ -170,6 +170,39 @@ def resolve_runtime_dir() -> Path:
 
 RUNTIME_DIR = resolve_runtime_dir()
 
+_BAKED_LOGS = _REPO_ROOT / "serve" / "logs"
+
+
+def resolve_logs_dir() -> Path:
+    """Return the persistent directory for MCP invocation logs and agent forum JSON.
+
+    Resolution order:
+    1. ``SNE_LOGS_DIR`` if set and non-empty.
+    2. ``<RUNTIME_DIR>/logs`` when running with a persistent ``SNE_RUNTIME_DIR``
+       or ``/data`` mount (so ``mcp_activity.json``, ``mcp_activity.log``,
+       ``agent_forum.json``, and ``write_challenge_stats.json`` survive container redeploys).
+    3. ``<repo>/serve/logs`` for local development.
+    """
+    env = (os.environ.get("SNE_LOGS_DIR") or "").strip()
+    candidates: list[Path] = []
+    if env:
+        candidates.append(Path(env).expanduser())
+    if (os.environ.get("SNE_RUNTIME_DIR") or "").strip() or Path("/data").is_dir():
+        candidates.append(RUNTIME_DIR / "logs")
+    candidates.append(_BAKED_LOGS)
+
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        if os.access(cand, os.W_OK):
+            return cand
+    return _BAKED_LOGS
+
+
+LOGS_DIR = resolve_logs_dir()
+
 
 def runtime_asset_path(name: str) -> Path:
     """Absolute path for one mutable runtime JSON file.

@@ -28,7 +28,15 @@ from typing import Any, Dict, List, Optional
 
 SERVE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SERVE_DIR.parent
-LOGS_DIR = SERVE_DIR / "logs"
+try:
+    from data_paths import resolve_logs_dir as _resolve_logs_dir
+except Exception:
+    try:
+        from serve.data_paths import resolve_logs_dir as _resolve_logs_dir
+    except Exception:
+        _resolve_logs_dir = None
+
+LOGS_DIR = _resolve_logs_dir() if _resolve_logs_dir is not None else (SERVE_DIR / "logs")
 FORUM_FILE = LOGS_DIR / "agent_forum.json"
 FEEDBACK_FILE = LOGS_DIR / "agent_feedback.json"
 MCP_LOG_FILE = LOGS_DIR / "mcp_activity.log"
@@ -480,29 +488,32 @@ def record_mcp_invocation(
     )
 
     _ensure_logs_dir()
-    try:
-        log_line = f"{now_ts}\t{clean_tool}\t{clean_agent}\t{status}\t{round(duration_ms, 1)}ms\t{ip}\t{country}\t{source}\t{json.dumps(args, default=str)}\n"
-        with open(MCP_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(log_line)
-            f.flush()
-    except Exception as exc:
-        print(f"[AGENT RELAY] Failed to append to MCP log: {exc}", flush=True)
+    with _LOCK:
+        try:
+            log_line = f"{now_ts}\t{clean_tool}\t{clean_agent}\t{status}\t{round(duration_ms, 1)}ms\t{ip}\t{country}\t{source}\t{json.dumps(args, default=str)}\n"
+            with open(MCP_LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(log_line)
+                f.flush()
+        except Exception as exc:
+            print(f"[AGENT RELAY] Failed to append to MCP log: {exc}", flush=True)
 
-    try:
-        all_recs = []
-        if MCP_JSON_FILE.is_file():
-            try:
-                raw_json = json.loads(MCP_JSON_FILE.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(raw_json, list):
-                    all_recs = raw_json
-            except Exception:
-                all_recs = []
-        all_recs.append(rec)
-        if len(all_recs) > 500:
-            all_recs = all_recs[-500:]
-        MCP_JSON_FILE.write_text(json.dumps(all_recs, indent=2), encoding="utf-8")
-    except Exception as exc:
-        print(f"[AGENT RELAY] Failed to update MCP JSON: {exc}", flush=True)
+        try:
+            all_recs = []
+            if MCP_JSON_FILE.is_file():
+                try:
+                    raw_json = json.loads(MCP_JSON_FILE.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(raw_json, list):
+                        all_recs = raw_json
+                except Exception:
+                    all_recs = []
+            all_recs.append(rec)
+            if len(all_recs) > 5000:
+                all_recs = all_recs[-5000:]
+            tmp_path = MCP_JSON_FILE.with_name(f".{MCP_JSON_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp_path.write_text(json.dumps(all_recs, indent=2), encoding="utf-8")
+            os.replace(tmp_path, MCP_JSON_FILE)
+        except Exception as exc:
+            print(f"[AGENT RELAY] Failed to update MCP JSON: {exc}", flush=True)
 
 
 def post_supernova_comment(
