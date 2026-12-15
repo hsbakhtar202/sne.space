@@ -636,7 +636,6 @@ def enrich_event(
                     year = int(disc_date[:4]) if disc_date[:4].isdigit() else 2026
                 else:
                     from ingest.tns_photometry import fetch_tns_photometry
-                    from ingest.coordinates import ra_dec_to_deg
 
                     cov = fetch_tns_photometry(bare_name, use_cache=False)
                     if cov.get("status") not in ("ok", "empty"):
@@ -731,12 +730,12 @@ def enrich_event(
                     ztf_oid = a
                     break
 
+            coords_deg = None
             if not ztf_oid:
                 # Attempt coordinate-based cone match in ALeRCE for any transient observed by ZTF
                 ra_entry = event.get("ra", [{}])[0].get("value")
                 dec_entry = event.get("dec", [{}])[0].get("value")
                 if ra_entry and dec_entry:
-                    from ingest.coordinates import ra_dec_to_deg
                     coords_deg = ra_dec_to_deg(ra_entry, dec_entry)
                     if coords_deg:
                         r_deg, d_deg = coords_deg

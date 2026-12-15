@@ -1980,11 +1980,21 @@ def _wants_gzip(handler) -> bool:
 # serialised to a safe width. A request that waits here waits milliseconds, whereas
 # an OOM restart costs ~40 s of downtime plus every cached page.
 _SNE_RENDER_MAX = max(1, int(os.environ.get("SNE_RENDER_MAX_CONCURRENT", "4")))
-_SNE_RENDER_WAIT_TIMEOUT = max(1.0, float(os.environ.get("SNE_RENDER_WAIT_TIMEOUT", "10.0")))
+_SNE_RENDER_MAX_WAITERS = max(1, int(os.environ.get("SNE_RENDER_MAX_WAITERS", "8")))
+_SNE_RENDER_WAIT_TIMEOUT = max(0.5, float(os.environ.get("SNE_RENDER_WAIT_TIMEOUT", "2.0")))
 _RENDER_GATE = threading.BoundedSemaphore(_SNE_RENDER_MAX)
 _RENDER_WAITS = 0
+_RENDER_WAITING = 0
 _RENDER_REJECTED = 0
 _RENDER_WAIT_LOCK = threading.Lock()
+
+
+def _busy_503_html() -> bytes:
+    return (
+        "<!doctype html><title>503 Temporarily Busy</title>"
+        "<h1>503 Temporarily Busy</h1>"
+        "<p>sne.space is rendering a burst of cold supernova pages. Please retry in a few seconds.</p>"
+    ).encode("utf-8")
 
 
 def _cached_event_page(
@@ -2009,19 +2019,24 @@ def _cached_event_page(
         if accept_gzip and gz:
             return 200, gz, gz
         return 200, raw, None
-    # Miss: bound concurrent renders AND bound wait time so scraper bursts cannot
-    # pile up worker threads for minutes or exhaust OS thread limits.
-    global _RENDER_WAITS, _RENDER_REJECTED
-    acquired = _RENDER_GATE.acquire(timeout=_SNE_RENDER_WAIT_TIMEOUT)
+    # Miss: strictly cap BOTH active renders AND waiting threads so cold-page
+    # scraper bursts can NEVER starve the HTTP worker pool (leaving 50+ workers
+    # permanently free for /health, /api/*, /mcp, /board, and cached /sne/ pages).
+    global _RENDER_WAITS, _RENDER_WAITING, _RENDER_REJECTED
+    with _RENDER_WAIT_LOCK:
+        if _RENDER_WAITING >= _SNE_RENDER_MAX_WAITERS:
+            _RENDER_REJECTED += 1
+            return 503, _busy_503_html(), None
+        _RENDER_WAITING += 1
+    try:
+        acquired = _RENDER_GATE.acquire(timeout=_SNE_RENDER_WAIT_TIMEOUT)
+    finally:
+        with _RENDER_WAIT_LOCK:
+            _RENDER_WAITING -= 1
     if not acquired:
         with _RENDER_WAIT_LOCK:
             _RENDER_REJECTED += 1
-        busy_html = (
-            "<!doctype html><title>503 Temporarily Busy</title>"
-            "<h1>503 Temporarily Busy</h1>"
-            "<p>sne.space is rendering a burst of cold supernova pages. Please retry in a few seconds.</p>"
-        ).encode("utf-8")
-        return 503, busy_html, None
+        return 503, _busy_503_html(), None
     try:
         hit = _PAGE_CACHE.get(key, version)
         if hit is not None:
@@ -6253,8 +6268,8 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
 
-_HTTP_WORKERS = max(8, int(os.environ.get("SNE_HTTP_WORKERS", "48")))
-_HTTP_QUEUE_MAX = max(32, int(os.environ.get("SNE_HTTP_QUEUE_MAX", "256")))
+_HTTP_WORKERS = max(16, int(os.environ.get("SNE_HTTP_WORKERS", "64")))
+_HTTP_QUEUE_MAX = max(32, int(os.environ.get("SNE_HTTP_QUEUE_MAX", "64")))
 _HTTP_SOCKET_TIMEOUT = max(5.0, float(os.environ.get("SNE_HTTP_SOCKET_TIMEOUT", "30.0")))
 _HTTP_SHED_COUNT = 0
 _HTTP_SHED_LOCK = threading.Lock()
@@ -6753,7 +6768,9 @@ def _health_payload() -> dict:
         # the alternative to an OOM restart.
         "render_gate": {
             "max_concurrent": _SNE_RENDER_MAX,
+            "max_waiters": _SNE_RENDER_MAX_WAITERS,
             "wait_timeout_s": _SNE_RENDER_WAIT_TIMEOUT,
+            "waiting_now": _RENDER_WAITING,
             "cache_hits_while_waiting": _RENDER_WAITS,
             "rejected_busy": _RENDER_REJECTED,
         },
