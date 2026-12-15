@@ -1980,8 +1980,10 @@ def _wants_gzip(handler) -> bool:
 # serialised to a safe width. A request that waits here waits milliseconds, whereas
 # an OOM restart costs ~40 s of downtime plus every cached page.
 _SNE_RENDER_MAX = max(1, int(os.environ.get("SNE_RENDER_MAX_CONCURRENT", "4")))
+_SNE_RENDER_WAIT_TIMEOUT = max(1.0, float(os.environ.get("SNE_RENDER_WAIT_TIMEOUT", "10.0")))
 _RENDER_GATE = threading.BoundedSemaphore(_SNE_RENDER_MAX)
 _RENDER_WAITS = 0
+_RENDER_REJECTED = 0
 _RENDER_WAIT_LOCK = threading.Lock()
 
 
@@ -2007,12 +2009,20 @@ def _cached_event_page(
         if accept_gzip and gz:
             return 200, gz, gz
         return 200, raw, None
-    # Miss: bound concurrent renders so a burst of cold requests cannot exhaust the
-    # container's memory limit. The gate wraps only the expensive path, and the
-    # cache is re-checked after acquiring because another thread may have rendered
-    # the same page while this one waited.
-    global _RENDER_WAITS
-    with _RENDER_GATE:
+    # Miss: bound concurrent renders AND bound wait time so scraper bursts cannot
+    # pile up worker threads for minutes or exhaust OS thread limits.
+    global _RENDER_WAITS, _RENDER_REJECTED
+    acquired = _RENDER_GATE.acquire(timeout=_SNE_RENDER_WAIT_TIMEOUT)
+    if not acquired:
+        with _RENDER_WAIT_LOCK:
+            _RENDER_REJECTED += 1
+        busy_html = (
+            "<!doctype html><title>503 Temporarily Busy</title>"
+            "<h1>503 Temporarily Busy</h1>"
+            "<p>sne.space is rendering a burst of cold supernova pages. Please retry in a few seconds.</p>"
+        ).encode("utf-8")
+        return 503, busy_html, None
+    try:
         hit = _PAGE_CACHE.get(key, version)
         if hit is not None:
             raw, gz = hit
@@ -2022,6 +2032,8 @@ def _cached_event_page(
                 return 200, gz, gz
             return 200, raw, None
         code, body = _event_page(name, entered, is_story=is_story, fp=fp)
+    finally:
+        _RENDER_GATE.release()
     if code == 200 and body and len(body) > 256:
         try:
             gz = gzip.compress(body, compresslevel=5)
@@ -6062,7 +6074,10 @@ class Handler(SimpleHTTPRequestHandler):
                     code, body, gz = _cached_event_page(
                         resolved, entered, is_story, fp, accept_gzip=_wants_gzip(self)
                     )
-                    headers = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"} if gz else None
+                    if code == 503:
+                        headers = {"Retry-After": "5", "Cache-Control": "no-store"}
+                    else:
+                        headers = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"} if gz else None
                     self._send(code, "text/html; charset=utf-8", body, headers)
                 else:
                     # Permissive fallback: render pro cockpit or story page directly for the requested event name
@@ -6070,7 +6085,10 @@ class Handler(SimpleHTTPRequestHandler):
                     code, body, gz = _cached_event_page(
                         fallback_name, None, is_story, fp, accept_gzip=_wants_gzip(self)
                     )
-                    headers = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"} if gz else None
+                    if code == 503:
+                        headers = {"Retry-After": "5", "Cache-Control": "no-store"}
+                    else:
+                        headers = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"} if gz else None
                     self._send(code, "text/html; charset=utf-8", body, headers)
                 return
 
@@ -6235,16 +6253,83 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
 
+_HTTP_WORKERS = max(8, int(os.environ.get("SNE_HTTP_WORKERS", "48")))
+_HTTP_QUEUE_MAX = max(32, int(os.environ.get("SNE_HTTP_QUEUE_MAX", "256")))
+_HTTP_SOCKET_TIMEOUT = max(5.0, float(os.environ.get("SNE_HTTP_SOCKET_TIMEOUT", "30.0")))
+_HTTP_SHED_COUNT = 0
+_HTTP_SHED_LOCK = threading.Lock()
+
+
 class ReusableThreadingServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    # socketserver defaults to a listen backlog of 5. That is the single biggest
-    # cause of the "20 requests take 15 s" symptom: the 6th..20th simultaneous
-    # connections are not queued in userspace, they are dropped and the client
-    # retries with a 200 ms SYN backoff. Measured here as ~550-650 ms per request
-    # on a 3 ms cached page. 512 gives the kernel room to hand off to accept().
+    # socketserver defaults to a listen backlog of 5. 512 gives the kernel room
+    # to hand off bursts to accept(), while the fixed worker pool below prevents
+    # unbounded per-connection thread creation ("RuntimeError: can't start new thread")
+    # under residential-proxy scraper swarms.
     request_queue_size = 512
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        import queue as _q
+        self._conn_queue: "_q.Queue[tuple | None]" = _q.Queue(maxsize=_HTTP_QUEUE_MAX)
+        self._worker_threads: list[threading.Thread] = []
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+        for i in range(_HTTP_WORKERS):
+            t = threading.Thread(
+                target=self._worker_loop,
+                name=f"http-worker-{i}",
+                daemon=True,
+            )
+            t.start()
+            self._worker_threads.append(t)
+
+    def _worker_loop(self):
+        while True:
+            item = self._conn_queue.get()
+            if item is None:
+                self._conn_queue.task_done()
+                return
+            request, client_address = item
+            try:
+                self.process_request_thread(request, client_address)
+            finally:
+                self._conn_queue.task_done()
+
+    def process_request(self, request, client_address):
+        import queue as _q
+        try:
+            request.settimeout(_HTTP_SOCKET_TIMEOUT)
+        except Exception:
+            pass
+        try:
+            self._conn_queue.put_nowait((request, client_address))
+        except _q.Full:
+            global _HTTP_SHED_COUNT
+            with _HTTP_SHED_LOCK:
+                _HTTP_SHED_COUNT += 1
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Retry-After: 5\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    b"Connection: close\r\n"
+                    b"Content-Length: 23\r\n\r\n"
+                    b"503 Server Busy (retry)"
+                )
+            except Exception:
+                pass
+            self.shutdown_request(request)
+
+    def server_close(self):
+        import queue as _q
+        super().server_close()
+        for _ in self._worker_threads:
+            try:
+                self._conn_queue.put_nowait(None)
+            except _q.Full:
+                break
 
     def server_bind(self):
         import socket
@@ -6258,7 +6343,7 @@ class ReusableThreadingServer(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         exc_type, _, _ = sys.exc_info()
-        if exc_type in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        if exc_type in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             return
         super().handle_error(request, client_address)
 
@@ -6668,7 +6753,14 @@ def _health_payload() -> dict:
         # the alternative to an OOM restart.
         "render_gate": {
             "max_concurrent": _SNE_RENDER_MAX,
+            "wait_timeout_s": _SNE_RENDER_WAIT_TIMEOUT,
             "cache_hits_while_waiting": _RENDER_WAITS,
+            "rejected_busy": _RENDER_REJECTED,
+        },
+        "http_pool": {
+            "workers": _HTTP_WORKERS,
+            "queue_max": _HTTP_QUEUE_MAX,
+            "shed_503_count": _HTTP_SHED_COUNT,
         },
         "enrich_queue": _ENRICH_QUEUE.stats() if _ENRICH_QUEUE is not None else {},
         "enrich_subsystem": enrich_subsystem_health(),
