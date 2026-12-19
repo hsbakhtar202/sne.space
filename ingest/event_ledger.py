@@ -26,11 +26,16 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _LOCK = threading.Lock()
+_BUILDER_PROC_LOCK = threading.Lock()
+_BUILDER_PROCS: Dict[str, subprocess.Popen] = {}
+_TAIL_SEQ_REV: Dict[str, Tuple[int, int, int, int]] = {}
 _MJD_EPOCH = datetime.datetime(1858, 11, 17, 0, 0, 0, tzinfo=datetime.timezone.utc)
 
 ASSERTION_FIELDS = (
@@ -472,7 +477,168 @@ def index_path(base_dir: Optional[Path] = None) -> Path:
 _INDEX_SCHEMA_VERSION = "2"
 _SYNC_FLUSH_BATCH = 5000
 _SYNC_COMMIT_LINES = 25000
+_SUBPROCESS_COMMIT_LINES = 10000
 _BULK_BACKFILL_BYTES = 5_000_000
+
+
+def _allow_inline_bulk() -> bool:
+    """Whether bulk SQLite backfill (>= 5 MB) may run inline in this process.
+
+    ``serve/server.py`` sets ``SNE_LEDGER_INLINE_BULK=0`` so a multi-million-line
+    backfill NEVER runs inside the HTTP server's Python GIL; instead it is
+    offloaded to an isolated ``nice 19`` subprocess writing to a ``.building``
+    file and atomically swapped on completion.
+    """
+    val = (os.environ.get("SNE_LEDGER_INLINE_BULK") or "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def _index_needs_bulk_backfill(lp: Path) -> bool:
+    """O(1) check for whether ``lp`` requires a bulk (>= 5 MB) SQLite backfill."""
+    if not lp.is_file():
+        return False
+    try:
+        st = os.stat(lp)
+    except OSError:
+        return False
+    cur_inode = int(st.st_ino)
+    cur_size = int(st.st_size)
+    if cur_size < _BULK_BACKFILL_BYTES:
+        return False
+
+    db_path = lp.with_suffix(".sqlite3")
+    if not db_path.is_file():
+        return True
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        meta = {k: v for k, v in conn.execute("SELECT key, value FROM meta")}
+    except Exception:
+        return True
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    stored_ver = meta.get("schema_version", "")
+    try:
+        stored_inode = int(meta.get("jsonl_inode", "0") or 0)
+        stored_offset = int(meta.get("jsonl_offset", "0") or 0)
+    except ValueError:
+        return True
+    if stored_ver != _INDEX_SCHEMA_VERSION or stored_inode != cur_inode or cur_size < stored_offset:
+        return True
+    return (cur_size - stored_offset) >= _BULK_BACKFILL_BYTES
+
+
+def _should_defer_bulk_backfill(lp: Path) -> bool:
+    return (not _allow_inline_bulk()) and _index_needs_bulk_backfill(lp)
+
+
+def _launch_index_builder(lp: Path) -> bool:
+    """Ensure a single low-priority background subprocess is building the SQLite index."""
+    key = str(lp.resolve())
+    with _BUILDER_PROC_LOCK:
+        existing = _BUILDER_PROCS.get(key)
+        if existing is not None and existing.poll() is None:
+            return True
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        env = dict(os.environ)
+        env["SNE_LEDGER_INLINE_BULK"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "ingest.event_ledger", "--build-index", key],
+                cwd=repo_root,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=None,
+            )
+            _BUILDER_PROCS[key] = proc
+            return True
+        except Exception as exc:
+            print(f"[event_ledger] failed to launch index builder subprocess: {exc}", flush=True)
+            return False
+
+
+def warm_ledger_index_async(base_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Startup hook: never block or hog the HTTP server's GIL on a bulk backfill."""
+    lp = ledger_path(base_dir)
+    if not lp.is_file():
+        return {"status": "empty", "indexing": False}
+    if _should_defer_bulk_backfill(lp):
+        launched = _launch_index_builder(lp)
+        return {"status": "indexing", "indexing": True, "subprocess_launched": launched}
+    rec = reconcile_ledger(base_dir=base_dir)
+    return {"status": "ready", "indexing": False, **rec}
+
+
+def _tail_scan_seq_and_rev(lp: Path) -> Tuple[int, int]:
+    """O(1) tail scan of ``event_changes.jsonl`` for (max_seq, max_rev) while index builds.
+
+    Caller holds ``_LOCK``. Never reads the whole file and never triggers a SQLite backfill.
+    """
+    if not lp.is_file():
+        return 0, 0
+    st = os.stat(lp)
+    cur_inode = int(st.st_ino)
+    cur_size = int(st.st_size)
+    key = str(lp)
+    cached = _TAIL_SEQ_REV.get(key)
+    if cached is not None and cached[0] == cur_inode and cached[1] == cur_size:
+        return cached[2], cached[3]
+
+    max_seq = 0
+    max_rev = 0
+    window = 262_144  # 256 KB tail is plenty for normal appends
+    with open(lp, "rb") as f:
+        while True:
+            start = max(0, cur_size - window)
+            f.seek(start)
+            if start > 0:
+                f.readline()  # discard partial first line
+            for raw in f:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                seq = rec.get("seq")
+                if isinstance(seq, int) and seq > max_seq:
+                    max_seq = seq
+                rev = rec.get("ledger_revision")
+                if isinstance(rev, int) and rev > max_rev:
+                    max_rev = rev
+            if max_seq > 0 or max_rev > 0 or start == 0:
+                break
+            window *= 4
+
+    _TAIL_SEQ_REV[key] = (cur_inode, cur_size, max_seq, max_rev)
+    return max_seq, max_rev
+
+
+def _update_tail_seq_rev_cache(lp: Path, max_seq: int, max_rev: int) -> None:
+    try:
+        st = os.stat(lp)
+        _TAIL_SEQ_REV[str(lp)] = (int(st.st_ino), int(st.st_size), max_seq, max_rev)
+    except OSError:
+        pass
+
+
+def _indexing_response(extra: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "status": "indexing",
+        "indexing": True,
+        "message": "Event ledger SQLite index is warming in a background process; retry shortly.",
+        "retry_after_seconds": 10,
+        **extra,
+    }
 
 
 def _unlink_sqlite_files(db_path: Path) -> None:
@@ -625,15 +791,21 @@ def _read_clean_records_at_offsets(
     return out
 
 
-def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
+def _sync_index_locked(
+    lp: Path,
+    *,
+    db_path_override: Optional[Path] = None,
+    commit_lines: int = _SYNC_COMMIT_LINES,
+    bulk_pause_s: float = 0.002,
+) -> Tuple[sqlite3.Connection, int, int]:
     """Incrementally sync lean offset SQLite index from canonical ``event_changes.jsonl``.
 
     Stores only lightweight metadata + ``(line_offset, line_len)`` byte pointers into
     ``event_changes.jsonl`` (never duplicates JSON payloads, never modifies JSONL).
     Caps SQLite cache at 4 MB and builds secondary indexes after bulk backfill.
-    Caller must hold ``_LOCK``.
+    Caller must hold ``_LOCK`` (or own ``db_path_override`` exclusively in a subprocess).
     """
-    db_path = lp.with_suffix(".sqlite3")
+    db_path = db_path_override or lp.with_suffix(".sqlite3")
     for attempt in range(2):
         conn: Optional[sqlite3.Connection] = None
         try:
@@ -838,7 +1010,7 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                             flushed_pending_revs.discard(rev)
 
                     lines_since_commit += 1
-                    if lines_since_commit >= _SYNC_COMMIT_LINES:
+                    if lines_since_commit >= commit_lines:
                         _flush_in_flight_to_pending()
                         _set_meta(conn, {
                             "schema_version": _INDEX_SCHEMA_VERSION,
@@ -850,7 +1022,8 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                         conn.commit()
                         if is_bulk:
                             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                            time.sleep(0.002)
+                            if bulk_pause_s > 0:
+                                time.sleep(bulk_pause_s)
                         lines_since_commit = 0
 
             _flush_in_flight_to_pending()
@@ -959,7 +1132,12 @@ def commit_event_with_ledger(
 
     lp = ledger_path(base_dir)
     with _LOCK:
-        max_seq, max_rev = _scan_seq_and_rev(lp)
+        defer_index = _should_defer_bulk_backfill(lp)
+        if defer_index:
+            _launch_index_builder(lp)
+            max_seq, max_rev = _tail_scan_seq_and_rev(lp)
+        else:
+            max_seq, max_rev = _scan_seq_and_rev(lp)
         rev = max_rev + 1
         stamped_obj["_ledger_revision"] = rev
         stamped_obj["_event_sha256"] = event_sha
@@ -1008,8 +1186,10 @@ def commit_event_with_ledger(
                     "reason": "event_json_write_failed",
                     "reconciled_at": _utc_now_iso(),
                 }])
-                conn, _, _ = _sync_index_locked(lp)
-                conn.close()
+                _update_tail_seq_rev_cache(lp, seq, rev)
+                if not defer_index:
+                    conn, _, _ = _sync_index_locked(lp)
+                    conn.close()
             raise
 
         # Step 3: Append durable commit marker & incrementally advance SQLite index
@@ -1022,8 +1202,10 @@ def commit_event_with_ledger(
                 "changes_count": len(pending_records),
                 "committed_at": _utc_now_iso(),
             }])
-            conn, _, _ = _sync_index_locked(lp)
-            conn.close()
+            _update_tail_seq_rev_cache(lp, seq, rev)
+            if not defer_index:
+                conn, _, _ = _sync_index_locked(lp)
+                conn.close()
 
     return {
         "written": True,
@@ -1092,7 +1274,7 @@ def _reconcile_locked(lp: Path) -> Tuple[sqlite3.Connection, Dict[str, int]]:
     return conn, {"committed": committed, "rolled_back": rolled_back}
 
 
-def reconcile_ledger(base_dir: Optional[Path] = None) -> Dict[str, int]:
+def reconcile_ledger(base_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Reconcile any dangling ``pending`` ledger revisions after a crash.
 
     For every revision that has ``pending`` change records without a matching
@@ -1104,6 +1286,9 @@ def reconcile_ledger(base_dir: Optional[Path] = None) -> Dict[str, int]:
     lp = ledger_path(base_dir)
     if not lp.is_file():
         return {"committed": 0, "rolled_back": 0}
+    if _should_defer_bulk_backfill(lp):
+        _launch_index_builder(lp)
+        return {"committed": 0, "rolled_back": 0, "indexing": True}
 
     with _LOCK:
         conn, res = _reconcile_locked(lp)
@@ -1140,6 +1325,14 @@ def get_recent_changes(
             "returned_count": 0,
             "changes": [],
         }
+    if _should_defer_bulk_backfill(lp):
+        _launch_index_builder(lp)
+        return _indexing_response({
+            "latest_cursor": 0,
+            "total_matching": 0,
+            "returned_count": 0,
+            "changes": [],
+        })
 
     with _LOCK:
         conn, _ = _reconcile_locked(lp)
@@ -1194,6 +1387,14 @@ def get_event_history(
             "returned_count": 0,
             "history": [],
         }
+    if _should_defer_bulk_backfill(lp):
+        _launch_index_builder(lp)
+        return _indexing_response({
+            "event": target,
+            "total_changes": 0,
+            "returned_count": 0,
+            "history": [],
+        })
 
     with _LOCK:
         conn, _ = _reconcile_locked(lp)
@@ -1267,6 +1468,15 @@ def get_reclassifications(
             "returned_count": 0,
             "reclassifications": [],
         }
+    if _should_defer_bulk_backfill(lp):
+        _launch_index_builder(lp)
+        return _indexing_response({
+            "latest_cursor": 0,
+            "since_cursor": seq_c if seq_c is not None else ts_c,
+            "total_reclassifications": 0,
+            "returned_count": 0,
+            "reclassifications": [],
+        })
 
     with _LOCK:
         conn, _ = _reconcile_locked(lp)
@@ -1326,6 +1536,16 @@ def get_changes_since(
             "returned_count": 0,
             "changes": [],
         }
+    if _should_defer_bulk_backfill(lp):
+        _launch_index_builder(lp)
+        return _indexing_response({
+            "cursor": seq_c if seq_c is not None else ts_c,
+            "next_cursor": seq_c if seq_c is not None else 0,
+            "latest_cursor": 0,
+            "has_more": False,
+            "returned_count": 0,
+            "changes": [],
+        })
 
     with _LOCK:
         conn, _ = _reconcile_locked(lp)
@@ -1387,6 +1607,14 @@ def get_conflicting_observations(
             "returned_count": 0,
             "conflicts": [],
         }
+    if _should_defer_bulk_backfill(lp):
+        _launch_index_builder(lp)
+        return _indexing_response({
+            "latest_cursor": 0,
+            "total_conflicts": 0,
+            "returned_count": 0,
+            "conflicts": [],
+        })
 
     with _LOCK:
         conn, _ = _reconcile_locked(lp)
@@ -1417,3 +1645,63 @@ def get_conflicting_observations(
         "returned_count": len(recent),
         "conflicts": recent,
     }
+
+
+def build_index_cli(lp: Path) -> None:
+    """Isolated low-priority subprocess builder for ``event_changes.sqlite3``.
+
+    Reads ``event_changes.jsonl`` read-only, writes resumably to
+    ``event_changes.sqlite3.building`` (never touching the live server's Python
+    GIL or ``_LOCK``), compacts WAL into a single file, and atomically swaps it
+    into ``event_changes.sqlite3``.
+    """
+    try:
+        os.nice(19)
+    except Exception:
+        pass
+    if not lp.is_file():
+        return
+    t0 = time.monotonic()
+    db_path = lp.with_suffix(".sqlite3")
+    building_path = lp.with_suffix(".sqlite3.building")
+    print(
+        f"[event_ledger] background builder starting for {lp} ({lp.stat().st_size / (1024 * 1024):.1f} MB)",
+        file=sys.stderr,
+        flush=True,
+    )
+    conn, max_seq, max_rev = _sync_index_locked(
+        lp,
+        db_path_override=building_path,
+        commit_lines=_SUBPROCESS_COMMIT_LINES,
+        bulk_pause_s=0.015,
+    )
+    try:
+        total_rows = int(conn.execute("SELECT COUNT(*) FROM changes").fetchone()[0])
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.commit()
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        for p in (Path(str(building_path) + suffix), Path(str(db_path) + suffix)):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+    os.replace(building_path, db_path)
+    dt = time.monotonic() - t0
+    sz_mb = db_path.stat().st_size / (1024 * 1024) if db_path.is_file() else 0.0
+    print(
+        f"[event_ledger] background index ready: {total_rows} rows (max_seq={max_seq}, max_rev={max_rev}) "
+        f"in {dt:.1f}s ({sz_mb:.1f} MB)",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--build-index":
+        build_index_cli(Path(sys.argv[2]))
+    else:
+        build_index_cli(ledger_path())

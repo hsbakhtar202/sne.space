@@ -5705,11 +5705,17 @@ class Handler(SimpleHTTPRequestHandler):
                     limit=limit_val or 200,
                     change_type=change_type_val,
                 )
+            status_code = 503 if isinstance(resp, dict) and resp.get("status") == "indexing" else 200
+            resp_headers = (
+                {"Cache-Control": "no-store", "Retry-After": str(resp.get("retry_after_seconds", 10))}
+                if status_code == 503
+                else {"Cache-Control": "no-cache"}
+            )
             self._send(
-                200,
+                status_code,
                 "application/json; charset=utf-8",
                 json.dumps(resp, indent=2).encode("utf-8"),
-                {"Cache-Control": "no-cache"},
+                resp_headers,
             )
             return
 
@@ -6811,19 +6817,17 @@ def main():
         except Exception as exc:
             print(f"[persistence] sentinel failed: {exc}", flush=True)
     print(f"[data_paths] event corpus: {DATA_OUT}", flush=True)
-    # Reconcile any crash-interrupted ledger publication revisions and warm the
-    # sidecar SQLite ledger index asynchronously so port binding / /health never
-    # stalls during a first-boot backfill of event_changes.jsonl.
-    def _warm_event_ledger():
-        try:
-            from ingest.event_ledger import reconcile_ledger as _reconcile_event_ledger
-            _rec = _reconcile_event_ledger()
-            if _rec.get("committed") or _rec.get("rolled_back"):
-                print(f"[event_ledger] startup reconciliation: {_rec}", flush=True)
-        except Exception as exc:
-            print(f"[event_ledger] startup reconciliation skipped: {exc}", flush=True)
-
-    threading.Thread(target=_warm_event_ledger, name="event-ledger-warm", daemon=True).start()
+    # Never allow bulk ledger SQLite backfills (>= 5 MB) to run inside the HTTP
+    # server's Python GIL; offload them to an isolated nice-19 subprocess so live
+    # requests, cold renders, and /healthz probes never starve.
+    os.environ.setdefault("SNE_LEDGER_INLINE_BULK", "0")
+    try:
+        from ingest.event_ledger import warm_ledger_index_async as _warm_ledger_index_async
+        _rec = _warm_ledger_index_async()
+        if _rec.get("indexing") or _rec.get("committed") or _rec.get("rolled_back"):
+            print(f"[event_ledger] startup warm: {_rec}", flush=True)
+    except Exception as exc:
+        print(f"[event_ledger] startup warm skipped: {exc}", flush=True)
     # Warm names cache & spatial cone index
     _names_maps()
     if init_cone_index is not None:

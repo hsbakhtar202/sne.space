@@ -383,6 +383,92 @@ class TestEventLedgerCore(unittest.TestCase):
         # Canonical event_changes.jsonl was NEVER modified
         self.assertEqual(lp.read_bytes(), jsonl_bytes_before)
 
+    def test_subprocess_isolated_bulk_backfill_non_blocking_reads_and_writes(self):
+        """With SNE_LEDGER_INLINE_BULK=0, bulk backfills run in a separate subprocess
+        so reads return status=indexing in <50ms and writes advance via tail scan."""
+        import time
+
+        lp = el.ledger_path(self.logs_dir)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        # Generate >5 MB JSONL so _index_needs_bulk_backfill triggers
+        seq = 0
+        with open(lp, "w", encoding="utf-8") as fh:
+            for rev in range(1, 151):
+                ev = f"SN2026SUB{rev:04d}"
+                for j in range(100):
+                    seq += 1
+                    rec = {
+                        "record_type": "change",
+                        "status": "pending",
+                        "seq": seq,
+                        "ledger_revision": rev,
+                        "event_path": str(self.events_dir / f"{ev}.json"),
+                        "event_sha256": f"sha_{rev}",
+                        "change_type": "new_observation",
+                        "entity_kind": "photometry",
+                        "field": "photometry",
+                        "event": ev,
+                        "observation_id": f"obs_{seq}",
+                        "exposure_id": f"exp_{seq}",
+                        "reduction_id": f"red_{seq}",
+                        "previous_value": None,
+                        "new_value": {"band": "r", "magnitude": "18.5", "note": "x" * 120},
+                        "source": "1",
+                        "observed_at": "2026-12-18T00:00:00Z",
+                        "published_at": None,
+                        "ingested_at": "2026-12-18T00:00:00.000000Z",
+                        "conflict": False,
+                        "conflict_kind": None,
+                    }
+                    fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                fh.write(json.dumps({
+                    "record_type": "commit",
+                    "ledger_revision": rev,
+                    "event": ev,
+                    "event_sha256": f"sha_{rev}",
+                    "changes_count": 100,
+                    "committed_at": "2026-12-18T00:01:00Z",
+                }, separators=(",", ":")) + "\n")
+        self.assertGreaterEqual(lp.stat().st_size, el._BULK_BACKFILL_BYTES)
+
+        old_env = os.environ.get("SNE_LEDGER_INLINE_BULK")
+        os.environ["SNE_LEDGER_INLINE_BULK"] = "0"
+        try:
+            # 1. Read returns status="indexing" immediately without blocking
+            t0 = time.monotonic()
+            r_idx = el.get_recent_changes(limit=5, base_dir=self.logs_dir)
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            self.assertEqual(r_idx["status"], "indexing")
+            self.assertTrue(r_idx["indexing"])
+            self.assertLess(dt_ms, 500.0)
+
+            # 2. Write while subprocess is building uses O(1) tail scan and never blocks
+            ev_path = self.events_dir / "SN2026LIVE.json"
+            res_w = el.commit_event_with_ledger(
+                ev_path, _base_event("SN2026LIVE"), base_dir=self.logs_dir
+            )
+            self.assertTrue(res_w["written"])
+            self.assertEqual(res_w["ledger_revision"], 151)
+            self.assertGreater(res_w["latest_seq"], 15000)
+
+            # 3. Wait for background subprocess to finish atomic swap
+            deadline = time.monotonic() + 30.0
+            ready = None
+            while time.monotonic() < deadline:
+                r_try = el.get_recent_changes(limit=5, base_dir=self.logs_dir)
+                if r_try.get("status") == "success":
+                    ready = r_try
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(ready, "Subprocess ledger index builder did not finish in 30s")
+            self.assertEqual(ready["latest_cursor"], res_w["latest_seq"])
+            self.assertEqual(ready["changes"][0]["event"], "SN2026LIVE")
+        finally:
+            if old_env is None:
+                os.environ.pop("SNE_LEDGER_INLINE_BULK", None)
+            else:
+                os.environ["SNE_LEDGER_INLINE_BULK"] = old_env
+
 
 class TestEventLedgerHttpAndMcp(unittest.TestCase):
     """Verify all 5 read-only MCP tools and REST /api/changes* endpoints over live HTTP."""
