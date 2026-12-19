@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _LOCK = threading.Lock()
@@ -468,9 +469,10 @@ def index_path(base_dir: Optional[Path] = None) -> Path:
     return ledger_path(base_dir).with_suffix(".sqlite3")
 
 
-_INDEX_SCHEMA_VERSION = "1"
-_SYNC_FLUSH_BATCH = 2000
-_SYNC_COMMIT_LINES = 10000
+_INDEX_SCHEMA_VERSION = "2"
+_SYNC_FLUSH_BATCH = 5000
+_SYNC_COMMIT_LINES = 25000
+_BULK_BACKFILL_BYTES = 5_000_000
 
 
 def _unlink_sqlite_files(db_path: Path) -> None:
@@ -483,12 +485,43 @@ def _unlink_sqlite_files(db_path: Path) -> None:
             pass
 
 
-def _open_index_db(db_path: Path) -> sqlite3.Connection:
+def _create_secondary_indexes(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_changes_event_seq
+            ON changes(event_upper, seq);
+        CREATE INDEX IF NOT EXISTS idx_changes_reclass
+            ON changes(seq)
+            WHERE field = 'claimedtype' AND change_type = 'revised_interpretation';
+        CREATE INDEX IF NOT EXISTS idx_changes_conflict
+            ON changes(seq)
+            WHERE conflict = 1;
+        CREATE INDEX IF NOT EXISTS idx_pending_changes_rev
+            ON pending_changes(ledger_revision);
+        """
+    )
+
+
+def _drop_secondary_indexes(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        DROP INDEX IF EXISTS idx_changes_event_seq;
+        DROP INDEX IF EXISTS idx_changes_reclass;
+        DROP INDEX IF EXISTS idx_changes_conflict;
+        DROP INDEX IF EXISTS idx_changes_type_seq;
+        DROP INDEX IF EXISTS idx_changes_ingested_seq;
+        """
+    )
+
+
+def _open_index_db(db_path: Path, *, create_indexes: bool = True) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-4000")
+    conn.execute("PRAGMA temp_store=FILE")
+    conn.execute("PRAGMA wal_autocheckpoint=1000")
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS meta (
@@ -505,7 +538,8 @@ def _open_index_db(db_path: Path) -> sqlite3.Connection:
             conflict INTEGER NOT NULL,
             conflict_kind TEXT,
             has_previous INTEGER NOT NULL,
-            payload_json TEXT NOT NULL
+            line_offset INTEGER NOT NULL,
+            line_len INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS pending_revs (
             ledger_revision INTEGER PRIMARY KEY,
@@ -524,22 +558,13 @@ def _open_index_db(db_path: Path) -> sqlite3.Connection:
             conflict INTEGER NOT NULL,
             conflict_kind TEXT,
             has_previous INTEGER NOT NULL,
-            payload_json TEXT NOT NULL
+            line_offset INTEGER NOT NULL,
+            line_len INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_changes_event_seq
-            ON changes(event_upper, seq);
-        CREATE INDEX IF NOT EXISTS idx_changes_type_seq
-            ON changes(change_type, seq);
-        CREATE INDEX IF NOT EXISTS idx_changes_reclass
-            ON changes(field, change_type, seq);
-        CREATE INDEX IF NOT EXISTS idx_changes_conflict
-            ON changes(conflict, seq);
-        CREATE INDEX IF NOT EXISTS idx_changes_ingested_seq
-            ON changes(ingested_at, seq);
-        CREATE INDEX IF NOT EXISTS idx_pending_changes_rev
-            ON pending_changes(ledger_revision);
         """
     )
+    if create_indexes:
+        _create_secondary_indexes(conn)
     return conn
 
 
@@ -554,45 +579,72 @@ def _set_meta(conn: sqlite3.Connection, mapping: Dict[str, Any]) -> None:
     )
 
 
-def _rec_to_change_row(rec: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+def _rec_to_change_row(
+    rec: Dict[str, Any], line_offset: int, line_len: int
+) -> Optional[Tuple[Any, ...]]:
     seq = rec.get("seq")
     rev = rec.get("ledger_revision")
     if not isinstance(seq, int) or not isinstance(rev, int):
         return None
-    clean = {k: v for k, v in rec.items() if k not in ("record_type", "status", "event_path")}
+    ck = rec.get("conflict_kind")
     return (
         seq,
         rev,
-        str(clean.get("event") or "").strip().upper(),
-        str(clean.get("change_type") or "").strip().lower(),
-        str(clean.get("field") or "").strip(),
-        str(clean.get("ingested_at") or ""),
-        1 if clean.get("conflict") is True else 0,
-        str(clean.get("conflict_kind") or "").strip().lower() if clean.get("conflict_kind") else None,
-        1 if bool(clean.get("previous_value")) else 0,
-        json.dumps(clean, separators=(",", ":")),
+        str(rec.get("event") or "").strip().upper(),
+        str(rec.get("change_type") or "").strip().lower(),
+        str(rec.get("field") or "").strip(),
+        str(rec.get("ingested_at") or ""),
+        1 if rec.get("conflict") is True else 0,
+        str(ck).strip().lower() if ck else None,
+        1 if bool(rec.get("previous_value")) else 0,
+        line_offset,
+        line_len,
     )
 
 
-def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
-    """Incrementally sync sidecar SQLite index from canonical ``event_changes.jsonl``.
+def _read_clean_records_at_offsets(
+    lp: Path, offset_lens: Sequence[Tuple[int, int]]
+) -> List[Dict[str, Any]]:
+    """Hydrate only the requested rows directly from canonical ``event_changes.jsonl``."""
+    if not offset_lens or not lp.is_file():
+        return []
+    out: List[Dict[str, Any]] = []
+    with open(lp, "rb") as f:
+        for line_offset, line_len in offset_lens:
+            f.seek(int(line_offset))
+            raw = f.read(int(line_len))
+            try:
+                rec = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if isinstance(rec, dict):
+                rec.pop("record_type", None)
+                rec.pop("status", None)
+                rec.pop("event_path", None)
+                out.append(rec)
+    return out
 
-    Streams only bytes appended after ``jsonl_offset`` in bounded batches so RAM
-    stays flat (~O(1)) regardless of ledger size. Never modifies ``event_changes.jsonl``.
+
+def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
+    """Incrementally sync lean offset SQLite index from canonical ``event_changes.jsonl``.
+
+    Stores only lightweight metadata + ``(line_offset, line_len)`` byte pointers into
+    ``event_changes.jsonl`` (never duplicates JSON payloads, never modifies JSONL).
+    Caps SQLite cache at 4 MB and builds secondary indexes after bulk backfill.
     Caller must hold ``_LOCK``.
     """
     db_path = lp.with_suffix(".sqlite3")
     for attempt in range(2):
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = _open_index_db(db_path)
+            conn = _open_index_db(db_path, create_indexes=False)
             meta = _get_meta(conn)
 
             if not lp.is_file():
                 if meta.get("jsonl_offset", "0") != "0" or meta.get("schema_version") != _INDEX_SCHEMA_VERSION:
-                    conn.execute("DELETE FROM changes")
-                    conn.execute("DELETE FROM pending_changes")
-                    conn.execute("DELETE FROM pending_revs")
+                    conn.close()
+                    _unlink_sqlite_files(db_path)
+                    conn = _open_index_db(db_path, create_indexes=True)
                     _set_meta(conn, {
                         "schema_version": _INDEX_SCHEMA_VERSION,
                         "jsonl_inode": "0",
@@ -601,6 +653,8 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                         "max_rev": "0",
                     })
                     conn.commit()
+                else:
+                    _create_secondary_indexes(conn)
                 return conn, 0, 0
 
             st = os.stat(lp)
@@ -619,9 +673,10 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                 or cur_size < stored_offset
             )
             if need_rebuild:
-                conn.execute("DELETE FROM changes")
-                conn.execute("DELETE FROM pending_changes")
-                conn.execute("DELETE FROM pending_revs")
+                # Recreate DB file from scratch so v1->v2 schema upgrade drops old space cleanly
+                conn.close()
+                _unlink_sqlite_files(db_path)
+                conn = _open_index_db(db_path, create_indexes=False)
                 stored_offset = 0
                 max_seq = 0
                 max_rev = 0
@@ -635,7 +690,14 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                 conn.commit()
 
             if cur_size == stored_offset:
+                _create_secondary_indexes(conn)
                 return conn, max_seq, max_rev
+
+            is_bulk = (cur_size - stored_offset) >= _BULK_BACKFILL_BYTES
+            if is_bulk:
+                _drop_secondary_indexes(conn)
+            else:
+                _create_secondary_indexes(conn)
 
             flushed_pending_revs: set[int] = {
                 int(r[0]) for r in conn.execute("SELECT ledger_revision FROM pending_revs")
@@ -657,8 +719,9 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                         """
                         INSERT OR REPLACE INTO pending_changes (
                             seq, ledger_revision, event_upper, change_type, field,
-                            ingested_at, conflict, conflict_kind, has_previous, payload_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ingested_at, conflict, conflict_kind, has_previous,
+                            line_offset, line_len
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         all_rows,
                     )
@@ -682,6 +745,7 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                 if stored_offset > 0:
                     f.seek(stored_offset)
                 while True:
+                    line_offset = f.tell()
                     raw = f.readline()
                     if not raw:
                         break
@@ -691,7 +755,8 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                             json.loads(raw.decode("utf-8", errors="replace"))
                         except Exception:
                             break
-                    offset = f.tell()
+                    line_len = len(raw)
+                    offset = line_offset + line_len
                     line = raw.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
@@ -711,7 +776,7 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
 
                     rtype = rec.get("record_type")
                     if rtype == "change" and isinstance(rev, int):
-                        row = _rec_to_change_row(rec)
+                        row = _rec_to_change_row(rec, line_offset, line_len)
                         if row is not None:
                             in_flight_rows.setdefault(rev, []).append(row)
                             info = in_flight_meta.setdefault(
@@ -736,8 +801,9 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                                 """
                                 INSERT OR REPLACE INTO changes (
                                     seq, ledger_revision, event_upper, change_type, field,
-                                    ingested_at, conflict, conflict_kind, has_previous, payload_json
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    ingested_at, conflict, conflict_kind, has_previous,
+                                    line_offset, line_len
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 direct_rows,
                             )
@@ -746,11 +812,13 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                                 """
                                 INSERT OR REPLACE INTO changes (
                                     seq, ledger_revision, event_upper, change_type, field,
-                                    ingested_at, conflict, conflict_kind, has_previous, payload_json
+                                    ingested_at, conflict, conflict_kind, has_previous,
+                                    line_offset, line_len
                                 )
                                 SELECT
                                     seq, ledger_revision, event_upper, change_type, field,
-                                    ingested_at, conflict, conflict_kind, has_previous, payload_json
+                                    ingested_at, conflict, conflict_kind, has_previous,
+                                    line_offset, line_len
                                 FROM pending_changes
                                 WHERE ledger_revision = ?
                                 """,
@@ -780,6 +848,9 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                             "max_rev": max_rev,
                         })
                         conn.commit()
+                        if is_bulk:
+                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                            time.sleep(0.002)
                         lines_since_commit = 0
 
             _flush_in_flight_to_pending()
@@ -791,6 +862,10 @@ def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
                 "max_rev": max_rev,
             })
             conn.commit()
+            if is_bulk:
+                _create_secondary_indexes(conn)
+                conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return conn, max_seq, max_rev
         except sqlite3.DatabaseError:
             if conn is not None:
@@ -1081,13 +1156,13 @@ def get_recent_changes(
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             total_matching = int(conn.execute(f"SELECT COUNT(*) FROM changes {where}", params).fetchone()[0])
             rows = conn.execute(
-                f"SELECT payload_json FROM changes {where} ORDER BY seq DESC LIMIT ?",
+                f"SELECT line_offset, line_len FROM changes {where} ORDER BY seq DESC LIMIT ?",
                 [*params, capped],
             ).fetchall()
         finally:
             conn.close()
 
-    recent = [json.loads(r[0]) for r in rows]
+    recent = _read_clean_records_at_offsets(lp, rows)
     return {
         "status": "success",
         "latest_cursor": latest_cursor,
@@ -1131,15 +1206,15 @@ def get_event_history(
             where = "WHERE " + " AND ".join(clauses)
             total_changes = int(conn.execute(f"SELECT COUNT(*) FROM changes {where}", params).fetchone()[0])
             rows = conn.execute(
-                f"SELECT payload_json FROM ("
-                f"  SELECT seq, payload_json FROM changes {where} ORDER BY seq DESC LIMIT ?"
+                f"SELECT line_offset, line_len FROM ("
+                f"  SELECT seq, line_offset, line_len FROM changes {where} ORDER BY seq DESC LIMIT ?"
                 f") ORDER BY seq ASC",
                 [*params, capped],
             ).fetchall()
         finally:
             conn.close()
 
-    page = [json.loads(r[0]) for r in rows]
+    page = _read_clean_records_at_offsets(lp, rows)
     return {
         "status": "success",
         "event": target,
@@ -1210,13 +1285,13 @@ def get_reclassifications(
             where = "WHERE " + " AND ".join(clauses)
             total_reclass = int(conn.execute(f"SELECT COUNT(*) FROM changes {where}", params).fetchone()[0])
             rows = conn.execute(
-                f"SELECT payload_json FROM changes {where} ORDER BY seq DESC LIMIT ?",
+                f"SELECT line_offset, line_len FROM changes {where} ORDER BY seq DESC LIMIT ?",
                 [*params, capped],
             ).fetchall()
         finally:
             conn.close()
 
-    recent = [json.loads(r[0]) for r in rows]
+    recent = _read_clean_records_at_offsets(lp, rows)
     return {
         "status": "success",
         "latest_cursor": latest_cursor,
@@ -1272,14 +1347,14 @@ def get_changes_since(
                 params.append(ev)
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             rows = conn.execute(
-                f"SELECT payload_json FROM changes {where} ORDER BY seq ASC LIMIT ?",
+                f"SELECT line_offset, line_len FROM changes {where} ORDER BY seq ASC LIMIT ?",
                 [*params, capped + 1],
             ).fetchall()
         finally:
             conn.close()
 
     has_more = len(rows) > capped
-    page = [json.loads(r[0]) for r in rows[:capped]]
+    page = _read_clean_records_at_offsets(lp, rows[:capped])
     next_cursor = page[-1]["seq"] if page else (seq_c if seq_c is not None else latest_cursor)
     return {
         "status": "success",
@@ -1328,13 +1403,13 @@ def get_conflicting_observations(
             where = "WHERE " + " AND ".join(clauses)
             total_conflicts = int(conn.execute(f"SELECT COUNT(*) FROM changes {where}", params).fetchone()[0])
             rows = conn.execute(
-                f"SELECT payload_json FROM changes {where} ORDER BY seq DESC LIMIT ?",
+                f"SELECT line_offset, line_len FROM changes {where} ORDER BY seq DESC LIMIT ?",
                 [*params, capped],
             ).fetchall()
         finally:
             conn.close()
 
-    recent = [json.loads(r[0]) for r in rows]
+    recent = _read_clean_records_at_offsets(lp, rows)
     return {
         "status": "success",
         "latest_cursor": latest_cursor,
