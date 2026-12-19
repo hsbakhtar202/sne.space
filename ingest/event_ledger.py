@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -463,30 +464,351 @@ def _canonical_event_sha256(event_envelope: Dict[str, Any]) -> str:
     ).hexdigest()
 
 
-def _scan_seq_and_rev(lp: Path) -> Tuple[int, int]:
-    """Scan ledger to determine highest seq and ledger_revision (crash-safe)."""
-    max_seq = 0
-    max_rev = 0
-    if not lp.is_file():
-        return 0, 0
-    try:
-        with open(lp, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
+def index_path(base_dir: Optional[Path] = None) -> Path:
+    return ledger_path(base_dir).with_suffix(".sqlite3")
+
+
+_INDEX_SCHEMA_VERSION = "1"
+_SYNC_FLUSH_BATCH = 2000
+_SYNC_COMMIT_LINES = 10000
+
+
+def _unlink_sqlite_files(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(str(db_path) + suffix)
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _open_index_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS changes (
+            seq INTEGER PRIMARY KEY,
+            ledger_revision INTEGER NOT NULL,
+            event_upper TEXT NOT NULL,
+            change_type TEXT NOT NULL,
+            field TEXT NOT NULL,
+            ingested_at TEXT NOT NULL,
+            conflict INTEGER NOT NULL,
+            conflict_kind TEXT,
+            has_previous INTEGER NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_revs (
+            ledger_revision INTEGER PRIMARY KEY,
+            event TEXT NOT NULL,
+            event_path TEXT NOT NULL,
+            event_sha256 TEXT NOT NULL,
+            count INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_changes (
+            seq INTEGER PRIMARY KEY,
+            ledger_revision INTEGER NOT NULL,
+            event_upper TEXT NOT NULL,
+            change_type TEXT NOT NULL,
+            field TEXT NOT NULL,
+            ingested_at TEXT NOT NULL,
+            conflict INTEGER NOT NULL,
+            conflict_kind TEXT,
+            has_previous INTEGER NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_changes_event_seq
+            ON changes(event_upper, seq);
+        CREATE INDEX IF NOT EXISTS idx_changes_type_seq
+            ON changes(change_type, seq);
+        CREATE INDEX IF NOT EXISTS idx_changes_reclass
+            ON changes(field, change_type, seq);
+        CREATE INDEX IF NOT EXISTS idx_changes_conflict
+            ON changes(conflict, seq);
+        CREATE INDEX IF NOT EXISTS idx_changes_ingested_seq
+            ON changes(ingested_at, seq);
+        CREATE INDEX IF NOT EXISTS idx_pending_changes_rev
+            ON pending_changes(ledger_revision);
+        """
+    )
+    return conn
+
+
+def _get_meta(conn: sqlite3.Connection) -> Dict[str, str]:
+    return {k: v for k, v in conn.execute("SELECT key, value FROM meta")}
+
+
+def _set_meta(conn: sqlite3.Connection, mapping: Dict[str, Any]) -> None:
+    conn.executemany(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+        [(k, str(v)) for k, v in mapping.items()],
+    )
+
+
+def _rec_to_change_row(rec: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+    seq = rec.get("seq")
+    rev = rec.get("ledger_revision")
+    if not isinstance(seq, int) or not isinstance(rev, int):
+        return None
+    clean = {k: v for k, v in rec.items() if k not in ("record_type", "status", "event_path")}
+    return (
+        seq,
+        rev,
+        str(clean.get("event") or "").strip().upper(),
+        str(clean.get("change_type") or "").strip().lower(),
+        str(clean.get("field") or "").strip(),
+        str(clean.get("ingested_at") or ""),
+        1 if clean.get("conflict") is True else 0,
+        str(clean.get("conflict_kind") or "").strip().lower() if clean.get("conflict_kind") else None,
+        1 if bool(clean.get("previous_value")) else 0,
+        json.dumps(clean, separators=(",", ":")),
+    )
+
+
+def _sync_index_locked(lp: Path) -> Tuple[sqlite3.Connection, int, int]:
+    """Incrementally sync sidecar SQLite index from canonical ``event_changes.jsonl``.
+
+    Streams only bytes appended after ``jsonl_offset`` in bounded batches so RAM
+    stays flat (~O(1)) regardless of ledger size. Never modifies ``event_changes.jsonl``.
+    Caller must hold ``_LOCK``.
+    """
+    db_path = lp.with_suffix(".sqlite3")
+    for attempt in range(2):
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _open_index_db(db_path)
+            meta = _get_meta(conn)
+
+            if not lp.is_file():
+                if meta.get("jsonl_offset", "0") != "0" or meta.get("schema_version") != _INDEX_SCHEMA_VERSION:
+                    conn.execute("DELETE FROM changes")
+                    conn.execute("DELETE FROM pending_changes")
+                    conn.execute("DELETE FROM pending_revs")
+                    _set_meta(conn, {
+                        "schema_version": _INDEX_SCHEMA_VERSION,
+                        "jsonl_inode": "0",
+                        "jsonl_offset": "0",
+                        "max_seq": "0",
+                        "max_rev": "0",
+                    })
+                    conn.commit()
+                return conn, 0, 0
+
+            st = os.stat(lp)
+            cur_inode = int(st.st_ino)
+            cur_size = int(st.st_size)
+
+            stored_ver = meta.get("schema_version", "")
+            stored_inode = int(meta.get("jsonl_inode", "0") or 0)
+            stored_offset = int(meta.get("jsonl_offset", "0") or 0)
+            max_seq = int(meta.get("max_seq", "0") or 0)
+            max_rev = int(meta.get("max_rev", "0") or 0)
+
+            need_rebuild = (
+                stored_ver != _INDEX_SCHEMA_VERSION
+                or stored_inode != cur_inode
+                or cur_size < stored_offset
+            )
+            if need_rebuild:
+                conn.execute("DELETE FROM changes")
+                conn.execute("DELETE FROM pending_changes")
+                conn.execute("DELETE FROM pending_revs")
+                stored_offset = 0
+                max_seq = 0
+                max_rev = 0
+                _set_meta(conn, {
+                    "schema_version": _INDEX_SCHEMA_VERSION,
+                    "jsonl_inode": cur_inode,
+                    "jsonl_offset": 0,
+                    "max_seq": 0,
+                    "max_rev": 0,
+                })
+                conn.commit()
+
+            if cur_size == stored_offset:
+                return conn, max_seq, max_rev
+
+            flushed_pending_revs: set[int] = {
+                int(r[0]) for r in conn.execute("SELECT ledger_revision FROM pending_revs")
+            }
+            in_flight_rows: Dict[int, List[Tuple[Any, ...]]] = {}
+            in_flight_meta: Dict[int, Dict[str, Any]] = {}
+            in_flight_count = 0
+
+            def _flush_in_flight_to_pending() -> None:
+                nonlocal in_flight_count
+                if not in_flight_rows:
+                    return
+                all_rows: List[Tuple[Any, ...]] = []
+                for rev_id, rows in in_flight_rows.items():
+                    all_rows.extend(rows)
+                    flushed_pending_revs.add(rev_id)
+                if all_rows:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO pending_changes (
+                            seq, ledger_revision, event_upper, change_type, field,
+                            ingested_at, conflict, conflict_kind, has_previous, payload_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        all_rows,
+                    )
+                for rev_id, info in in_flight_meta.items():
+                    conn.execute(
+                        """
+                        INSERT INTO pending_revs (ledger_revision, event, event_path, event_sha256, count)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(ledger_revision) DO UPDATE SET
+                            count = pending_revs.count + excluded.count
+                        """,
+                        (rev_id, info["event"], info["event_path"], info["event_sha256"], info["count"]),
+                    )
+                in_flight_rows.clear()
+                in_flight_meta.clear()
+                in_flight_count = 0
+
+            lines_since_commit = 0
+            offset = stored_offset
+            with open(lp, "rb") as f:
+                if stored_offset > 0:
+                    f.seek(stored_offset)
+                while True:
+                    raw = f.readline()
+                    if not raw:
+                        break
+                    # Guard against trailing partial line from an interrupted write
+                    if not raw.endswith(b"\n"):
+                        try:
+                            json.loads(raw.decode("utf-8", errors="replace"))
+                        except Exception:
+                            break
+                    offset = f.tell()
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+
+                    seq = rec.get("seq")
+                    if isinstance(seq, int) and seq > max_seq:
+                        max_seq = seq
+                    rev = rec.get("ledger_revision")
+                    if isinstance(rev, int) and rev > max_rev:
+                        max_rev = rev
+
+                    rtype = rec.get("record_type")
+                    if rtype == "change" and isinstance(rev, int):
+                        row = _rec_to_change_row(rec)
+                        if row is not None:
+                            in_flight_rows.setdefault(rev, []).append(row)
+                            info = in_flight_meta.setdefault(
+                                rev,
+                                {
+                                    "event": str(rec.get("event") or ""),
+                                    "event_path": str(rec.get("event_path") or ""),
+                                    "event_sha256": str(rec.get("event_sha256") or ""),
+                                    "count": 0,
+                                },
+                            )
+                            info["count"] += 1
+                            in_flight_count += 1
+                            if in_flight_count >= _SYNC_FLUSH_BATCH:
+                                _flush_in_flight_to_pending()
+                    elif rtype == "commit" and isinstance(rev, int):
+                        direct_rows = in_flight_rows.pop(rev, None)
+                        in_flight_meta.pop(rev, None)
+                        if direct_rows:
+                            in_flight_count -= len(direct_rows)
+                            conn.executemany(
+                                """
+                                INSERT OR REPLACE INTO changes (
+                                    seq, ledger_revision, event_upper, change_type, field,
+                                    ingested_at, conflict, conflict_kind, has_previous, payload_json
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                direct_rows,
+                            )
+                        if rev in flushed_pending_revs:
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO changes (
+                                    seq, ledger_revision, event_upper, change_type, field,
+                                    ingested_at, conflict, conflict_kind, has_previous, payload_json
+                                )
+                                SELECT
+                                    seq, ledger_revision, event_upper, change_type, field,
+                                    ingested_at, conflict, conflict_kind, has_previous, payload_json
+                                FROM pending_changes
+                                WHERE ledger_revision = ?
+                                """,
+                                (rev,),
+                            )
+                            conn.execute("DELETE FROM pending_changes WHERE ledger_revision = ?", (rev,))
+                            conn.execute("DELETE FROM pending_revs WHERE ledger_revision = ?", (rev,))
+                            flushed_pending_revs.discard(rev)
+                    elif rtype == "rolled_back" and isinstance(rev, int):
+                        dropped = in_flight_rows.pop(rev, None)
+                        in_flight_meta.pop(rev, None)
+                        if dropped:
+                            in_flight_count -= len(dropped)
+                        if rev in flushed_pending_revs:
+                            conn.execute("DELETE FROM pending_changes WHERE ledger_revision = ?", (rev,))
+                            conn.execute("DELETE FROM pending_revs WHERE ledger_revision = ?", (rev,))
+                            flushed_pending_revs.discard(rev)
+
+                    lines_since_commit += 1
+                    if lines_since_commit >= _SYNC_COMMIT_LINES:
+                        _flush_in_flight_to_pending()
+                        _set_meta(conn, {
+                            "schema_version": _INDEX_SCHEMA_VERSION,
+                            "jsonl_inode": cur_inode,
+                            "jsonl_offset": offset,
+                            "max_seq": max_seq,
+                            "max_rev": max_rev,
+                        })
+                        conn.commit()
+                        lines_since_commit = 0
+
+            _flush_in_flight_to_pending()
+            _set_meta(conn, {
+                "schema_version": _INDEX_SCHEMA_VERSION,
+                "jsonl_inode": cur_inode,
+                "jsonl_offset": offset,
+                "max_seq": max_seq,
+                "max_rev": max_rev,
+            })
+            conn.commit()
+            return conn, max_seq, max_rev
+        except sqlite3.DatabaseError:
+            if conn is not None:
                 try:
-                    rec = json.loads(line)
+                    conn.close()
                 except Exception:
-                    continue
-                seq = rec.get("seq")
-                if isinstance(seq, int) and seq > max_seq:
-                    max_seq = seq
-                rev = rec.get("ledger_revision")
-                if isinstance(rev, int) and rev > max_rev:
-                    max_rev = rev
-    except OSError:
-        pass
+                    pass
+            if attempt == 0:
+                _unlink_sqlite_files(db_path)
+                continue
+            raise
+    raise RuntimeError("Failed to initialize event ledger SQLite index")
+
+
+def _scan_seq_and_rev(lp: Path) -> Tuple[int, int]:
+    """Return highest seq and ledger_revision using incremental SQLite index."""
+    conn, max_seq, max_rev = _sync_index_locked(lp)
+    conn.close()
     return max_seq, max_rev
 
 
@@ -611,9 +933,11 @@ def commit_event_with_ledger(
                     "reason": "event_json_write_failed",
                     "reconciled_at": _utc_now_iso(),
                 }])
+                conn, _, _ = _sync_index_locked(lp)
+                conn.close()
             raise
 
-        # Step 3: Append durable commit marker
+        # Step 3: Append durable commit marker & incrementally advance SQLite index
         if pending_records:
             _append_jsonl_lines(lp, [{
                 "record_type": "commit",
@@ -623,6 +947,8 @@ def commit_event_with_ledger(
                 "changes_count": len(pending_records),
                 "committed_at": _utc_now_iso(),
             }])
+            conn, _, _ = _sync_index_locked(lp)
+            conn.close()
 
     return {
         "written": True,
@@ -630,6 +956,65 @@ def commit_event_with_ledger(
         "changes_recorded": len(pending_records),
         "latest_seq": seq,
     }
+
+
+def _reconcile_locked(lp: Path) -> Tuple[sqlite3.Connection, Dict[str, int]]:
+    """Sync index and reconcile any dangling pending revisions. Caller holds ``_LOCK``."""
+    conn, _, _ = _sync_index_locked(lp)
+    dangling_rows = conn.execute(
+        "SELECT ledger_revision, event, event_path, event_sha256, count "
+        "FROM pending_revs ORDER BY ledger_revision ASC"
+    ).fetchall()
+    if not dangling_rows:
+        return conn, {"committed": 0, "rolled_back": 0}
+
+    to_append: List[Dict[str, Any]] = []
+    committed = 0
+    rolled_back = 0
+    for rev, event_name, event_path, event_sha256, count in dangling_rows:
+        ep = Path(event_path) if event_path else None
+        on_disk_matches = False
+        if ep and ep.is_file():
+            try:
+                disk_doc = json.loads(ep.read_text(encoding="utf-8", errors="replace"))
+                ev_obj = next(iter(disk_doc.values())) if isinstance(disk_doc, dict) and disk_doc else {}
+                if isinstance(ev_obj, dict):
+                    disk_rev = ev_obj.get("_ledger_revision")
+                    disk_sha = ev_obj.get("_event_sha256")
+                    if (isinstance(disk_rev, int) and disk_rev >= rev) or (
+                        disk_sha and disk_sha == event_sha256
+                    ):
+                        on_disk_matches = True
+            except Exception:
+                on_disk_matches = False
+
+        if on_disk_matches:
+            to_append.append({
+                "record_type": "commit",
+                "ledger_revision": rev,
+                "event": event_name,
+                "event_sha256": event_sha256,
+                "changes_count": count,
+                "committed_at": _utc_now_iso(),
+                "reconciled": True,
+            })
+            committed += 1
+        else:
+            to_append.append({
+                "record_type": "rolled_back",
+                "ledger_revision": rev,
+                "event": event_name,
+                "event_sha256": event_sha256,
+                "reason": "crash_before_event_json_replace",
+                "reconciled_at": _utc_now_iso(),
+            })
+            rolled_back += 1
+
+    if to_append:
+        conn.close()
+        _append_jsonl_lines(lp, to_append)
+        conn, _, _ = _sync_index_locked(lp)
+    return conn, {"committed": committed, "rolled_back": rolled_back}
 
 
 def reconcile_ledger(base_dir: Optional[Path] = None) -> Dict[str, int]:
@@ -646,120 +1031,18 @@ def reconcile_ledger(base_dir: Optional[Path] = None) -> Dict[str, int]:
         return {"committed": 0, "rolled_back": 0}
 
     with _LOCK:
-        pending_revs: Dict[int, Dict[str, Any]] = {}
-        finalized_revs: set[int] = set()
-        with open(lp, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                rtype = rec.get("record_type")
-                rev = rec.get("ledger_revision")
-                if not isinstance(rev, int):
-                    continue
-                if rtype in ("commit", "rolled_back"):
-                    finalized_revs.add(rev)
-                elif rtype == "change":
-                    pending_revs.setdefault(rev, {
-                        "event": rec.get("event", ""),
-                        "event_path": rec.get("event_path", ""),
-                        "event_sha256": rec.get("event_sha256", ""),
-                        "count": 0,
-                    })
-                    pending_revs[rev]["count"] += 1
-
-        dangling = [rev for rev in sorted(pending_revs.keys()) if rev not in finalized_revs]
-        if not dangling:
-            return {"committed": 0, "rolled_back": 0}
-
-        to_append: List[Dict[str, Any]] = []
-        committed = 0
-        rolled_back = 0
-        for rev in dangling:
-            info = pending_revs[rev]
-            ep = Path(info["event_path"]) if info["event_path"] else None
-            on_disk_matches = False
-            if ep and ep.is_file():
-                try:
-                    disk_doc = json.loads(ep.read_text(encoding="utf-8", errors="replace"))
-                    ev_obj = next(iter(disk_doc.values())) if isinstance(disk_doc, dict) and disk_doc else {}
-                    if isinstance(ev_obj, dict):
-                        disk_rev = ev_obj.get("_ledger_revision")
-                        disk_sha = ev_obj.get("_event_sha256")
-                        if (isinstance(disk_rev, int) and disk_rev >= rev) or (
-                            disk_sha and disk_sha == info["event_sha256"]
-                        ):
-                            on_disk_matches = True
-                except Exception:
-                    on_disk_matches = False
-
-            if on_disk_matches:
-                to_append.append({
-                    "record_type": "commit",
-                    "ledger_revision": rev,
-                    "event": info["event"],
-                    "event_sha256": info["event_sha256"],
-                    "changes_count": info["count"],
-                    "committed_at": _utc_now_iso(),
-                    "reconciled": True,
-                })
-                committed += 1
-            else:
-                to_append.append({
-                    "record_type": "rolled_back",
-                    "ledger_revision": rev,
-                    "event": info["event"],
-                    "event_sha256": info["event_sha256"],
-                    "reason": "crash_before_event_json_replace",
-                    "reconciled_at": _utc_now_iso(),
-                })
-                rolled_back += 1
-
-        if to_append:
-            _append_jsonl_lines(lp, to_append)
-        return {"committed": committed, "rolled_back": rolled_back}
+        conn, res = _reconcile_locked(lp)
+        conn.close()
+        return res
 
 
-def _load_committed_changes(base_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Load only committed change records (reconciling any dangling revisions first)."""
-    reconcile_ledger(base_dir=base_dir)
-    lp = ledger_path(base_dir)
-    if not lp.is_file():
-        return []
-
-    raw_changes: List[Dict[str, Any]] = []
-    committed_revs: set[int] = set()
-    with open(lp, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except Exception:
-                continue
-            rtype = rec.get("record_type")
-            rev = rec.get("ledger_revision")
-            if rtype == "commit" and isinstance(rev, int):
-                committed_revs.add(rev)
-            elif rtype == "change":
-                raw_changes.append(rec)
-
-    out: List[Dict[str, Any]] = []
-    for rec in raw_changes:
-        if rec.get("ledger_revision") in committed_revs:
-            clean = {k: v for k, v in rec.items() if k not in ("record_type", "status", "event_path")}
-            out.append(clean)
-    out.sort(key=lambda r: int(r.get("seq", 0)))
-    return out
+def _latest_committed_seq(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
 
 
 # ---------------------------------------------------------------------------
-# Read-Only Agent Query API (5 core tools)
+# Read-Only Agent Query API (5 core tools) — O(log N) indexed SQLite queries
 # ---------------------------------------------------------------------------
 
 def get_recent_changes(
@@ -769,22 +1052,46 @@ def get_recent_changes(
     base_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Return the most recent committed observation/assertion changes."""
-    rows = _load_committed_changes(base_dir=base_dir)
-    latest_cursor = rows[-1]["seq"] if rows else 0
-
+    lp = ledger_path(base_dir)
     ct = (change_type or "").strip().lower()
     ev = (event or "").strip().upper()
-    filtered = [
-        r for r in rows
-        if (not ct or str(r.get("change_type", "")).lower() == ct)
-        and (not ev or str(r.get("event", "")).upper() == ev)
-    ]
     capped = max(1, min(int(limit or 50), 250))
-    recent = list(reversed(filtered[-capped:]))
+
+    if not lp.is_file():
+        return {
+            "status": "success",
+            "latest_cursor": 0,
+            "total_matching": 0,
+            "returned_count": 0,
+            "changes": [],
+        }
+
+    with _LOCK:
+        conn, _ = _reconcile_locked(lp)
+        try:
+            latest_cursor = _latest_committed_seq(conn)
+            clauses: List[str] = []
+            params: List[Any] = []
+            if ct:
+                clauses.append("change_type = ?")
+                params.append(ct)
+            if ev:
+                clauses.append("event_upper = ?")
+                params.append(ev)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            total_matching = int(conn.execute(f"SELECT COUNT(*) FROM changes {where}", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT payload_json FROM changes {where} ORDER BY seq DESC LIMIT ?",
+                [*params, capped],
+            ).fetchall()
+        finally:
+            conn.close()
+
+    recent = [json.loads(r[0]) for r in rows]
     return {
         "status": "success",
         "latest_cursor": latest_cursor,
-        "total_matching": len(filtered),
+        "total_matching": total_matching,
         "returned_count": len(recent),
         "changes": recent,
     }
@@ -800,19 +1107,43 @@ def get_event_history(
     target = (name or "").strip().upper()
     if not target:
         return {"error": "Missing required 'name' parameter."}
-    rows = _load_committed_changes(base_dir=base_dir)
+    lp = ledger_path(base_dir)
     ct = (change_type or "").strip().lower()
-    matches = [
-        r for r in rows
-        if str(r.get("event", "")).upper() == target
-        and (not ct or str(r.get("change_type", "")).lower() == ct)
-    ]
     capped = max(1, min(int(limit or 100), 500))
-    page = matches[-capped:]
+
+    if not lp.is_file():
+        return {
+            "status": "success",
+            "event": target,
+            "total_changes": 0,
+            "returned_count": 0,
+            "history": [],
+        }
+
+    with _LOCK:
+        conn, _ = _reconcile_locked(lp)
+        try:
+            clauses = ["event_upper = ?"]
+            params: List[Any] = [target]
+            if ct:
+                clauses.append("change_type = ?")
+                params.append(ct)
+            where = "WHERE " + " AND ".join(clauses)
+            total_changes = int(conn.execute(f"SELECT COUNT(*) FROM changes {where}", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT payload_json FROM ("
+                f"  SELECT seq, payload_json FROM changes {where} ORDER BY seq DESC LIMIT ?"
+                f") ORDER BY seq ASC",
+                [*params, capped],
+            ).fetchall()
+        finally:
+            conn.close()
+
+    page = [json.loads(r[0]) for r in rows]
     return {
         "status": "success",
         "event": target,
-        "total_changes": len(matches),
+        "total_changes": total_changes,
         "returned_count": len(page),
         "history": page,
     }
@@ -834,14 +1165,6 @@ def _parse_cursor_filter(cursor: Any) -> Tuple[Optional[int], Optional[str]]:
         return None, raw
 
 
-def _row_after_cursor(row: Dict[str, Any], seq_cursor: Optional[int], ts_cursor: Optional[str]) -> bool:
-    if seq_cursor is not None:
-        return int(row.get("seq", 0)) > seq_cursor
-    if ts_cursor is not None:
-        return str(row.get("ingested_at") or "") > ts_cursor
-    return True
-
-
 def get_reclassifications(
     limit: int = 50,
     since_cursor: Any = 0,
@@ -855,24 +1178,50 @@ def get_reclassifications(
     (``previous_value`` is non-empty, e.g. ``II`` -> ``IIn``). Set
     ``include_initial=True`` to also include initial first-time classifications.
     """
-    rows = _load_committed_changes(base_dir=base_dir)
-    latest_cursor = rows[-1]["seq"] if rows else 0
+    lp = ledger_path(base_dir)
     raw_cursor = since if since not in (None, "") else since_cursor
     seq_c, ts_c = _parse_cursor_filter(raw_cursor)
-    reclasses = [
-        r for r in rows
-        if _row_after_cursor(r, seq_c, ts_c)
-        and r.get("change_type") == "revised_interpretation"
-        and r.get("field") == "claimedtype"
-        and (include_initial or bool(r.get("previous_value")))
-    ]
     capped = max(1, min(int(limit or 50), 250))
-    recent = list(reversed(reclasses[-capped:]))
+
+    if not lp.is_file():
+        return {
+            "status": "success",
+            "latest_cursor": 0,
+            "since_cursor": seq_c if seq_c is not None else ts_c,
+            "total_reclassifications": 0,
+            "returned_count": 0,
+            "reclassifications": [],
+        }
+
+    with _LOCK:
+        conn, _ = _reconcile_locked(lp)
+        try:
+            latest_cursor = _latest_committed_seq(conn)
+            clauses = ["change_type = 'revised_interpretation'", "field = 'claimedtype'"]
+            params: List[Any] = []
+            if seq_c is not None:
+                clauses.append("seq > ?")
+                params.append(seq_c)
+            elif ts_c is not None:
+                clauses.append("ingested_at > ?")
+                params.append(ts_c)
+            if not include_initial:
+                clauses.append("has_previous = 1")
+            where = "WHERE " + " AND ".join(clauses)
+            total_reclass = int(conn.execute(f"SELECT COUNT(*) FROM changes {where}", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT payload_json FROM changes {where} ORDER BY seq DESC LIMIT ?",
+                [*params, capped],
+            ).fetchall()
+        finally:
+            conn.close()
+
+    recent = [json.loads(r[0]) for r in rows]
     return {
         "status": "success",
         "latest_cursor": latest_cursor,
         "since_cursor": seq_c if seq_c is not None else ts_c,
-        "total_reclassifications": len(reclasses),
+        "total_reclassifications": total_reclass,
         "returned_count": len(recent),
         "reclassifications": recent,
     }
@@ -886,27 +1235,58 @@ def get_changes_since(
     base_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Incrementally synchronize committed changes after ``cursor`` (seq int or ISO-8601 UTC)."""
-    rows = _load_committed_changes(base_dir=base_dir)
-    latest_cursor = rows[-1]["seq"] if rows else 0
+    lp = ledger_path(base_dir)
     seq_c, ts_c = _parse_cursor_filter(cursor)
     ct = (change_type or "").strip().lower()
     ev = (event or "").strip().upper()
-
-    matching = [
-        r for r in rows
-        if _row_after_cursor(r, seq_c, ts_c)
-        and (not ct or str(r.get("change_type", "")).lower() == ct)
-        and (not ev or str(r.get("event", "")).upper() == ev)
-    ]
     capped = max(1, min(int(limit or 100), 500))
-    page = matching[:capped]
+
+    if not lp.is_file():
+        return {
+            "status": "success",
+            "cursor": seq_c if seq_c is not None else ts_c,
+            "next_cursor": seq_c if seq_c is not None else 0,
+            "latest_cursor": 0,
+            "has_more": False,
+            "returned_count": 0,
+            "changes": [],
+        }
+
+    with _LOCK:
+        conn, _ = _reconcile_locked(lp)
+        try:
+            latest_cursor = _latest_committed_seq(conn)
+            clauses: List[str] = []
+            params: List[Any] = []
+            if seq_c is not None:
+                clauses.append("seq > ?")
+                params.append(seq_c)
+            elif ts_c is not None:
+                clauses.append("ingested_at > ?")
+                params.append(ts_c)
+            if ct:
+                clauses.append("change_type = ?")
+                params.append(ct)
+            if ev:
+                clauses.append("event_upper = ?")
+                params.append(ev)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(
+                f"SELECT payload_json FROM changes {where} ORDER BY seq ASC LIMIT ?",
+                [*params, capped + 1],
+            ).fetchall()
+        finally:
+            conn.close()
+
+    has_more = len(rows) > capped
+    page = [json.loads(r[0]) for r in rows[:capped]]
     next_cursor = page[-1]["seq"] if page else (seq_c if seq_c is not None else latest_cursor)
     return {
         "status": "success",
         "cursor": seq_c if seq_c is not None else ts_c,
         "next_cursor": next_cursor,
         "latest_cursor": latest_cursor,
-        "has_more": len(matching) > len(page),
+        "has_more": has_more,
         "returned_count": len(page),
         "changes": page,
     }
@@ -919,23 +1299,46 @@ def get_conflicting_observations(
     base_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Return committed records flagged with competing assertions or observation discrepancies."""
-    rows = _load_committed_changes(base_dir=base_dir)
-    latest_cursor = rows[-1]["seq"] if rows else 0
+    lp = ledger_path(base_dir)
     ev = (event or "").strip().upper()
     ck = (conflict_kind or "").strip().lower()
-
-    conflicts = [
-        r for r in rows
-        if r.get("conflict") is True
-        and (not ev or str(r.get("event", "")).upper() == ev)
-        and (not ck or str(r.get("conflict_kind") or "").lower() == ck)
-    ]
     capped = max(1, min(int(limit or 50), 250))
-    recent = list(reversed(conflicts[-capped:]))
+
+    if not lp.is_file():
+        return {
+            "status": "success",
+            "latest_cursor": 0,
+            "total_conflicts": 0,
+            "returned_count": 0,
+            "conflicts": [],
+        }
+
+    with _LOCK:
+        conn, _ = _reconcile_locked(lp)
+        try:
+            latest_cursor = _latest_committed_seq(conn)
+            clauses = ["conflict = 1"]
+            params: List[Any] = []
+            if ev:
+                clauses.append("event_upper = ?")
+                params.append(ev)
+            if ck:
+                clauses.append("conflict_kind = ?")
+                params.append(ck)
+            where = "WHERE " + " AND ".join(clauses)
+            total_conflicts = int(conn.execute(f"SELECT COUNT(*) FROM changes {where}", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT payload_json FROM changes {where} ORDER BY seq DESC LIMIT ?",
+                [*params, capped],
+            ).fetchall()
+        finally:
+            conn.close()
+
+    recent = [json.loads(r[0]) for r in rows]
     return {
         "status": "success",
         "latest_cursor": latest_cursor,
-        "total_conflicts": len(conflicts),
+        "total_conflicts": total_conflicts,
         "returned_count": len(recent),
         "conflicts": recent,
     }

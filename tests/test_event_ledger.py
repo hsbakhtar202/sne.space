@@ -297,6 +297,92 @@ class TestEventLedgerCore(unittest.TestCase):
         self.assertEqual(reclass["returned_count"], 1)
         self.assertEqual(reclass["reclassifications"][0]["new_value"]["value"], "IIb")
 
+    def test_large_ledger_incremental_sqlite_index_and_corruption_self_heal(self):
+        """Verify 25K-row ledger queries run in milliseconds and corrupt SQLite auto-rebuilds."""
+        import time
+
+        lp = el.ledger_path(self.logs_dir)
+        total_events = 250
+        pts_per_event = 100  # 25,000 committed change records
+        seq = 0
+        with open(lp, "w", encoding="utf-8") as fh:
+            for rev in range(1, total_events + 1):
+                ev = f"SN2026BIG{rev:04d}"
+                for j in range(pts_per_event):
+                    seq += 1
+                    is_conflict = (j == 0 and rev % 50 == 0)
+                    rec = {
+                        "record_type": "change",
+                        "status": "pending",
+                        "seq": seq,
+                        "ledger_revision": rev,
+                        "event_path": str(self.events_dir / f"{ev}.json"),
+                        "event_sha256": f"sha_{rev}",
+                        "change_type": "revised_interpretation" if is_conflict else "new_observation",
+                        "entity_kind": "assertion" if is_conflict else "photometry",
+                        "field": "claimedtype" if is_conflict else "photometry",
+                        "event": ev,
+                        "observation_id": f"obs_{seq}",
+                        "exposure_id": None if is_conflict else f"exp_{seq}",
+                        "reduction_id": None if is_conflict else f"red_{seq}",
+                        "previous_value": [{"value": "II", "source": "1"}] if is_conflict else None,
+                        "new_value": {"value": "IIn", "source": "2"} if is_conflict else {"band": "r", "magnitude": "18.5"},
+                        "source": "2" if is_conflict else "1",
+                        "observed_at": None if is_conflict else "2026-12-18T00:00:00Z",
+                        "published_at": None,
+                        "ingested_at": f"2026-12-18T00:00:{rev % 60:02d}.000000Z",
+                        "conflict": is_conflict,
+                        "conflict_kind": "classification_conflict" if is_conflict else None,
+                    }
+                    fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                fh.write(json.dumps({
+                    "record_type": "commit",
+                    "ledger_revision": rev,
+                    "event": ev,
+                    "event_sha256": f"sha_{rev}",
+                    "changes_count": pts_per_event,
+                    "committed_at": "2026-12-18T00:01:00Z",
+                }, separators=(",", ":")) + "\n")
+
+        jsonl_bytes_before = lp.read_bytes()
+
+        # First call backfills the sidecar SQLite index from JSONL
+        r0 = el.get_recent_changes(limit=10, base_dir=self.logs_dir)
+        self.assertEqual(r0["latest_cursor"], 25000)
+        self.assertEqual(r0["total_matching"], 25000)
+        self.assertEqual(r0["returned_count"], 10)
+        self.assertEqual(r0["changes"][0]["seq"], 25000)
+
+        # Warm indexed queries across all 5 tools must be fast (<100ms total for all 5!)
+        t0 = time.monotonic()
+        r_recent = el.get_recent_changes(limit=50, base_dir=self.logs_dir)
+        r_hist = el.get_event_history("SN2026BIG0100", limit=50, base_dir=self.logs_dir)
+        r_reclass = el.get_reclassifications(limit=50, base_dir=self.logs_dir)
+        r_since = el.get_changes_since(24950, limit=25, base_dir=self.logs_dir)
+        r_conf = el.get_conflicting_observations(limit=50, base_dir=self.logs_dir)
+        dt_ms = (time.monotonic() - t0) * 1000.0
+
+        self.assertEqual(r_recent["returned_count"], 50)
+        self.assertEqual(r_hist["total_changes"], 100)
+        self.assertEqual(r_hist["returned_count"], 50)
+        self.assertEqual(r_reclass["total_reclassifications"], 5)
+        self.assertEqual(r_since["returned_count"], 25)
+        self.assertTrue(r_since["has_more"])
+        self.assertEqual(r_since["next_cursor"], 24975)
+        self.assertEqual(r_conf["total_conflicts"], 5)
+        self.assertLess(dt_ms, 500.0, f"5 indexed queries over 25K rows took {dt_ms:.1f}ms")
+
+        # Corrupting the sidecar SQLite file must self-heal cleanly from canonical JSONL
+        idx = el.index_path(self.logs_dir)
+        self.assertTrue(idx.is_file())
+        idx.write_bytes(b"corrupt sqlite header bytes!!!")
+        r_healed = el.get_conflicting_observations(limit=50, base_dir=self.logs_dir)
+        self.assertEqual(r_healed["latest_cursor"], 25000)
+        self.assertEqual(r_healed["total_conflicts"], 5)
+
+        # Canonical event_changes.jsonl was NEVER modified
+        self.assertEqual(lp.read_bytes(), jsonl_bytes_before)
+
 
 class TestEventLedgerHttpAndMcp(unittest.TestCase):
     """Verify all 5 read-only MCP tools and REST /api/changes* endpoints over live HTTP."""

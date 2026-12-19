@@ -6811,14 +6811,19 @@ def main():
         except Exception as exc:
             print(f"[persistence] sentinel failed: {exc}", flush=True)
     print(f"[data_paths] event corpus: {DATA_OUT}", flush=True)
-    # Reconcile any crash-interrupted ledger publication revisions before serving.
-    try:
-        from ingest.event_ledger import reconcile_ledger as _reconcile_event_ledger
-        _rec = _reconcile_event_ledger()
-        if _rec.get("committed") or _rec.get("rolled_back"):
-            print(f"[event_ledger] startup reconciliation: {_rec}", flush=True)
-    except Exception as exc:
-        print(f"[event_ledger] startup reconciliation skipped: {exc}", flush=True)
+    # Reconcile any crash-interrupted ledger publication revisions and warm the
+    # sidecar SQLite ledger index asynchronously so port binding / /health never
+    # stalls during a first-boot backfill of event_changes.jsonl.
+    def _warm_event_ledger():
+        try:
+            from ingest.event_ledger import reconcile_ledger as _reconcile_event_ledger
+            _rec = _reconcile_event_ledger()
+            if _rec.get("committed") or _rec.get("rolled_back"):
+                print(f"[event_ledger] startup reconciliation: {_rec}", flush=True)
+        except Exception as exc:
+            print(f"[event_ledger] startup reconciliation skipped: {exc}", flush=True)
+
+    threading.Thread(target=_warm_event_ledger, name="event-ledger-warm", daemon=True).start()
     # Warm names cache & spatial cone index
     _names_maps()
     if init_cone_index is not None:
