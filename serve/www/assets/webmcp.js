@@ -886,6 +886,132 @@
   });
 
   // ==========================================
+  // TOOL 18: find_anomalous_transients
+  // ==========================================
+  registerTool({
+    name: 'find_anomalous_transients',
+    title: 'Find Anomalous Recent Transients',
+    description: 'Screen recent transients for physically unexpected behavior (superluminous candidates, class-envelope luminosity outliers, rapid rise/fade, late-time rebrightening, multi-source ledger conflicts, bright unclassified targets).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: { type: 'number', description: 'Lookback window in days (default: 90)' },
+        limit: { type: 'number', description: 'Maximum anomalies to return (default: 20)' },
+        min_phot: { type: 'number', description: 'Minimum photometry detections (default: 2)' }
+      }
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var params = new URLSearchParams();
+      if (args && args.days) params.set('days', String(args.days));
+      if (args && args.limit) params.set('limit', String(args.limit));
+      if (args && args.min_phot !== undefined) params.set('min_phot', String(args.min_phot));
+      var res = await fetch('/api/research/anomalies?' + params.toString());
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
+  // TOOL 19: find_similar_events
+  // ==========================================
+  registerTool({
+    name: 'find_similar_events',
+    title: 'Find Physically Similar Historical Supernovae',
+    description: 'Find well-observed historical supernovae with comparable M_peak, redshift, spectroscopic class family, and Bazin delta_m15.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Target supernova name (e.g. SN2023ixf)' },
+        limit: { type: 'number', description: 'Maximum analogs to return (default: 10)' },
+        cross_class: { type: 'boolean', description: 'Search across all classes (default: false)' }
+      },
+      required: ['name']
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var params = new URLSearchParams();
+      params.set('name', String((args && (args.name || args.event)) || ''));
+      if (args && args.limit) params.set('limit', String(args.limit));
+      if (args && args.cross_class) params.set('cross_class', 'true');
+      var res = await fetch('/api/research/similar?' + params.toString());
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
+  // TOOL 20: get_classification_evidence
+  // ==========================================
+  registerTool({
+    name: 'get_classification_evidence',
+    title: 'Audit Classification Evidence & Contradictions',
+    description: 'Audit why an object is classified the way it is and what contradicts that classification (provenance, ledger conflicts, M_peak, Bazin delta_m15, diagnostic spectral lines).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Supernova name (e.g. SN2023ixf)' }
+      },
+      required: ['name']
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var name = String((args && (args.name || args.event)) || '');
+      var res = await fetch('/api/research/classification-evidence?name=' + encodeURIComponent(name));
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
+  // TOOL 21: compare_light_curves
+  // ==========================================
+  registerTool({
+    name: 'compare_light_curves',
+    title: 'Compare Rest-Frame Light Curves',
+    description: 'Align 2-5 supernovae onto a common rest-frame phase grid with Bazin fits and pairwise parameter deltas.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        events: { type: 'string', description: 'Comma-separated list of 2-5 supernova names (e.g. SN2023ixf,SN2024ggi)' },
+        band: { type: 'string', description: 'Optional optical filter band (e.g. r, g, V)' }
+      },
+      required: ['events']
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var params = new URLSearchParams();
+      var evs = (args && args.events) || '';
+      params.set('events', Array.isArray(evs) ? evs.join(',') : String(evs));
+      if (args && args.band) params.set('band', String(args.band));
+      var res = await fetch('/api/research/compare?' + params.toString());
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
+  // TOOL 22: evaluate_hypothesis
+  // ==========================================
+  registerTool({
+    name: 'evaluate_hypothesis',
+    title: 'Evaluate Scientific Hypothesis Against Evidence',
+    description: 'Test a scientific hypothesis (e.g. CSM interaction, normal Type Ia, SLSN magnetar, FBOT, Type II-P plateau, heavy host dust, TDE) against an event\'s observational evidence.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Supernova name (e.g. SN2023ixf)' },
+        hypothesis: { type: 'string', description: 'Scientific hypothesis to evaluate' }
+      },
+      required: ['name', 'hypothesis']
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var params = new URLSearchParams();
+      params.set('name', String((args && (args.name || args.event)) || ''));
+      params.set('hypothesis', String((args && args.hypothesis) || ''));
+      var res = await fetch('/api/research/evaluate-hypothesis?' + params.toString());
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
   // 6. Declarative WebMCP Form Bridge
   // ==========================================
   function initDeclarativeTools() {

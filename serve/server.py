@@ -2965,6 +2965,106 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                 event=ev_arg,
                 conflict_kind=(str(args.get("conflict_kind") or "").strip() or None),
             )
+
+        elif tool_name == "find_anomalous_transients":
+            from serve.research_engine import find_anomalous_transients as _research_anomalies
+            def _load_ev_json(ev_name: str):
+                _, fp = _find_event_file(ev_name)
+                if not fp or not fp.is_file():
+                    return None
+                try:
+                    raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                    return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
+                except Exception:
+                    return None
+            res = _research_anomalies(
+                _get_catalog_store(),
+                _load_ev_json,
+                days=int(args.get("days", 90)),
+                limit=int(args.get("limit", 20)),
+                min_phot=int(args.get("min_phot", 2)),
+            )
+
+        elif tool_name == "find_similar_events":
+            from serve.research_engine import find_similar_events as _research_similar
+            name = str(args.get("name") or args.get("event") or args.get("q") or "").strip()
+            if not name:
+                res = {"error": "Missing required parameter 'name'"}
+            else:
+                def _load_ev_json(ev_name: str):
+                    _, fp = _find_event_file(ev_name)
+                    if not fp or not fp.is_file():
+                        return None
+                    try:
+                        raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                        return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
+                    except Exception:
+                        return None
+                cc = args.get("cross_class", False)
+                if isinstance(cc, str):
+                    cc = cc.strip().lower() in ("1", "true", "yes")
+                res = _research_similar(
+                    name,
+                    _resolve_event,
+                    _load_ev_json,
+                    _get_catalog_store(),
+                    limit=int(args.get("limit", 10)),
+                    cross_class=bool(cc),
+                )
+
+        elif tool_name == "get_classification_evidence":
+            from serve.research_engine import get_classification_evidence as _research_class_ev
+            name = str(args.get("name") or args.get("event") or args.get("q") or "").strip()
+            if not name:
+                res = {"error": "Missing required parameter 'name'"}
+            else:
+                def _load_ev_json(ev_name: str):
+                    _, fp = _find_event_file(ev_name)
+                    if not fp or not fp.is_file():
+                        return None
+                    try:
+                        raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                        return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
+                    except Exception:
+                        return None
+                res = _research_class_ev(name, _resolve_event, _load_ev_json)
+
+        elif tool_name == "compare_light_curves":
+            from serve.research_engine import compare_light_curves as _research_compare
+            raw_events = args.get("events")
+            if isinstance(raw_events, list):
+                ev_list = [str(x).strip() for x in raw_events if str(x).strip()]
+            else:
+                ev_list = [x.strip() for x in str(raw_events or "").split(",") if x.strip()]
+            def _load_ev_json(ev_name: str):
+                _, fp = _find_event_file(ev_name)
+                if not fp or not fp.is_file():
+                    return None
+                try:
+                    raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                    return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
+                except Exception:
+                    return None
+            band_arg = str(args.get("band") or "").strip() or None
+            res = _research_compare(ev_list, _resolve_event, _load_ev_json, band=band_arg)
+
+        elif tool_name == "evaluate_hypothesis":
+            from serve.research_engine import evaluate_hypothesis as _research_eval
+            name = str(args.get("name") or args.get("event") or args.get("q") or "").strip()
+            hyp = str(args.get("hypothesis") or "").strip()
+            if not name or not hyp:
+                res = {"error": "Missing required parameters 'name' and 'hypothesis'"}
+            else:
+                def _load_ev_json(ev_name: str):
+                    _, fp = _find_event_file(ev_name)
+                    if not fp or not fp.is_file():
+                        return None
+                    try:
+                        raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                        return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
+                    except Exception:
+                        return None
+                res = _research_eval(name, hyp, _resolve_event, _load_ev_json)
         else:
             res = {"error": f"Unknown tool '{tool_name}'"}
     except Exception as e:
@@ -5677,6 +5777,36 @@ class Handler(SimpleHTTPRequestHandler):
             meta = self._get_request_meta()
             res = _execute_mcp_tool_by_name("get_supernova", {"name": ev_q}, meta)
             code = 404 if isinstance(res, dict) and "error" in res else 200
+            self._send(
+                code,
+                "application/json; charset=utf-8",
+                json.dumps(res, indent=2).encode("utf-8"),
+                {"Cache-Control": "public, max-age=120"},
+            )
+            return
+
+        # Astronomical Research Intelligence API (Zero-Auth GET):
+        #   GET /api/research/anomalies?days=90&limit=20
+        #   GET /api/research/similar?name=SN2023ixf&limit=10
+        #   GET /api/research/classification-evidence?name=SN2023ixf
+        #   GET /api/research/compare?events=SN2023ixf,SN2024ggi&band=r
+        #   GET /api/research/evaluate-hypothesis?name=SN2023ixf&hypothesis=CSM+interaction
+        _RESEARCH_ROUTES = {
+            "/api/research/anomalies": "find_anomalous_transients",
+            "/api/research/similar": "find_similar_events",
+            "/api/research/classification-evidence": "get_classification_evidence",
+            "/api/research/compare": "compare_light_curves",
+            "/api/research/evaluate-hypothesis": "evaluate_hypothesis",
+        }
+        norm_research_path = path.rstrip("/")
+        if norm_research_path in _RESEARCH_ROUTES:
+            tool_name = _RESEARCH_ROUTES[norm_research_path]
+            tool_args = {k: v[0] for k, v in query.items() if v}
+            meta = self._get_request_meta()
+            res = _execute_mcp_tool_by_name(tool_name, tool_args, meta)
+            code = 400 if (isinstance(res, dict) and "error" in res and "Missing" in str(res.get("error"))) else (
+                404 if (isinstance(res, dict) and "error" in res and "not found" in str(res.get("error")).lower()) else 200
+            )
             self._send(
                 code,
                 "application/json; charset=utf-8",

@@ -944,6 +944,7 @@ function _fmt_field_val($field): string {
       <a href="/api/event?name=SN2023ixf">/api/event?name=SN2023ixf</a> &middot;
       <a href="/api/recent">/api/recent</a> &middot;
       <a href="/api/changes">/api/changes</a> &middot;
+      <a href="/api/research/anomalies?days=90&amp;limit=10">/api/research/anomalies</a> &middot;
       <a href="/api/board">/api/board</a> &middot;
       <a href="/.well-known/webmcp">/.well-known/webmcp</a> &middot;
       <a href="/.well-known/openapi.json">/.well-known/openapi.json</a>

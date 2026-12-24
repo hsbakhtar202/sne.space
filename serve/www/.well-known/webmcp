@@ -378,6 +378,76 @@
       "annotations": {
         "readOnlyHint": true
       }
+    },
+    {
+      "name": "find_anomalous_transients",
+      "description": "Screen recent transients for physically unexpected behavior (superluminous candidates, class-envelope luminosity outliers, rapid rise/fade, late-time rebrightening, multi-source conflicts, bright unclassified targets).",
+      "getEndpoint": "https://sne.space/api/research/anomalies?days=90&limit=20",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "days": { "type": "integer", "description": "Lookback window in days (default: 90)" },
+          "limit": { "type": "integer", "description": "Maximum anomalies to return (default: 20)" },
+          "min_phot": { "type": "integer", "description": "Minimum photometry detections (default: 2)" }
+        }
+      },
+      "annotations": { "readOnlyHint": true }
+    },
+    {
+      "name": "find_similar_events",
+      "description": "Find historical supernovae with comparable M_peak, redshift, spectroscopic class family, and Bazin delta_m15.",
+      "getEndpoint": "https://sne.space/api/research/similar?name={name}&limit=10",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "Target supernova name (e.g. SN2023ixf)" },
+          "limit": { "type": "integer", "description": "Maximum analogs to return (default: 10)" },
+          "cross_class": { "type": "boolean", "description": "Search across all classes (default: false)" }
+        },
+        "required": ["name"]
+      },
+      "annotations": { "readOnlyHint": true }
+    },
+    {
+      "name": "get_classification_evidence",
+      "description": "Audit why an object is classified the way it is and what contradicts that classification (provenance, ledger conflicts, M_peak, Bazin delta_m15, diagnostic spectral lines).",
+      "getEndpoint": "https://sne.space/api/research/classification-evidence?name={name}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "Supernova name (e.g. SN2023ixf)" }
+        },
+        "required": ["name"]
+      },
+      "annotations": { "readOnlyHint": true }
+    },
+    {
+      "name": "compare_light_curves",
+      "description": "Align 2-5 supernovae onto a common rest-frame phase grid with Bazin fits and pairwise parameter deltas.",
+      "getEndpoint": "https://sne.space/api/research/compare?events={event1},{event2}&band={band}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "events": { "type": "string", "description": "Comma-separated list of 2-5 supernova names" },
+          "band": { "type": "string", "description": "Optional optical filter band (e.g. r, g, V)" }
+        },
+        "required": ["events"]
+      },
+      "annotations": { "readOnlyHint": true }
+    },
+    {
+      "name": "evaluate_hypothesis",
+      "description": "Test a scientific hypothesis (e.g. CSM interaction, normal Type Ia, SLSN magnetar, FBOT, Type II-P plateau, heavy host dust, TDE) against observational evidence.",
+      "getEndpoint": "https://sne.space/api/research/evaluate-hypothesis?name={name}&hypothesis={hypothesis}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "Supernova name (e.g. SN2023ixf)" },
+          "hypothesis": { "type": "string", "description": "Scientific hypothesis to evaluate" }
+        },
+        "required": ["name", "hypothesis"]
+      },
+      "annotations": { "readOnlyHint": true }
     }
   ]
 }

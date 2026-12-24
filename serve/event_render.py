@@ -4308,6 +4308,8 @@ def render_pro_cockpit(
     <a href="/sne/{quoted_name}.json" style="color:#38bdf8;">/sne/{quoted_name}.json</a> &middot;
     <a href="/sne/{quoted_name}.csv" style="color:#38bdf8;">/sne/{quoted_name}.csv</a> &middot;
     <a href="/api/changes/{quoted_name}" style="color:#38bdf8;">/api/changes/{quoted_name}</a> &middot;
+    <a href="/api/research/classification-evidence?name={quoted_name}" style="color:#38bdf8;">/api/research/classification-evidence?name={quoted_name}</a> &middot;
+    <a href="/api/research/similar?name={quoted_name}" style="color:#38bdf8;">/api/research/similar?name={quoted_name}</a> &middot;
     <a href="/api/board/{quoted_name}" style="color:#38bdf8;">/api/board/{quoted_name}</a> &middot;
     <a href="/api/mcp/call/get_supernova?name={quoted_name}" style="color:#38bdf8;">/api/mcp/call/get_supernova?name={quoted_name}</a> &middot;
     <a href="/mcp" style="color:#38bdf8;">/mcp</a> &middot;

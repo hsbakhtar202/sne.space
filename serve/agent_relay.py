@@ -1461,5 +1461,75 @@ MCP_TOOLS = [
             }
         },
         "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "find_anomalous_transients",
+        "title": "Find Anomalous Recent Transients",
+        "description": "Screen recent supernovae and transients for physically unexpected behavior: superluminous candidates (M_peak <= -21), class-envelope luminosity outliers, rapid rise (>=0.45 mag/d) or fast fade (>=0.15 mag/d), late-time rebrightening (>=0.5 mag), multi-source ledger conflicts, and bright unclassified targets. Returns ranked anomalies with methodology, uncertainties, sources, and suggested follow-up.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {"type": "integer", "description": "Lookback window in days (default: 90, max: 3650)", "default": 90},
+                "limit": {"type": "integer", "description": "Maximum anomalies to return (default: 20, max: 50)", "default": 20},
+                "min_phot": {"type": "integer", "description": "Minimum photometry points required (default: 2)", "default": 2}
+            }
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "find_similar_events",
+        "title": "Find Physically Similar Historical Supernovae",
+        "description": "Find well-observed historical supernovae with comparable physical characteristics (extinction-corrected M_peak, redshift, spectroscopic class family, and Bazin delta_m15) to a target event. Returns ranked analogs with physical deltas, similarity scores, and direct light-curve comparison URLs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Target supernova name or IAU designation (e.g. 'SN2023ixf')"},
+                "limit": {"type": "integer", "description": "Maximum similar events to return (default: 10, max: 30)", "default": 10},
+                "cross_class": {"type": "boolean", "description": "If true, search across all astrophysical classes instead of prioritizing same class family (default: false)", "default": False}
+            },
+            "required": ["name"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "get_classification_evidence",
+        "title": "Audit Classification Evidence & Contradictions",
+        "description": "Answer why an object is classified the way it is and what contradicts that classification. Audits catalog provenance citations, tri-temporal ledger conflicts and reclassifications, extinction-corrected M_peak, rest-frame Bazin delta_m15, and automated rest-frame spectral diagnostic lines.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Supernova name or IAU designation (e.g. 'SN2023ixf')"}
+            },
+            "required": ["name"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "compare_light_curves",
+        "title": "Compare Rest-Frame Light Curves",
+        "description": "Align 2 to 5 supernovae onto a common rest-frame phase grid relative to peak ((MJD - t_max)/(1 + z)), fit Bazin light-curve parameters (M_peak, delta_m15, tau_rise, tau_fall), and compute pairwise parameter deltas and overlapping-phase RMS differences.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "events": {"type": "string", "description": "Comma-separated list of 2-5 supernova names (e.g. 'SN2023ixf,SN2024ggi')"},
+                "band": {"type": "string", "description": "Optional optical filter band (e.g. 'r', 'g', 'V'); auto-selects best common band if omitted"}
+            },
+            "required": ["events"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "evaluate_hypothesis",
+        "title": "Evaluate Scientific Hypothesis Against Evidence",
+        "description": "Test a natural-language astrophysical hypothesis (e.g. 'CSM interaction', 'normal Type Ia', 'SLSN magnetar', 'fast transient FBOT', 'Type II-P plateau', 'heavy host dust', 'TDE') against an event's photometry, absolute magnitude, Bazin fit, blackbody SED temperature, and spectral lines. Returns verdict, confidence, per-criterion tests, missing observations needed, and sources.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Supernova name or IAU designation (e.g. 'SN2023ixf')"},
+                "hypothesis": {"type": "string", "description": "Scientific hypothesis to evaluate (e.g. 'CSM interaction', 'normal Type Ia', 'heavy host dust')"}
+            },
+            "required": ["name", "hypothesis"]
+        },
+        "annotations": {"readOnlyHint": True}
     }
 ]
