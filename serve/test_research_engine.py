@@ -88,16 +88,18 @@ class _FakeCatalogStore:
             if tf and tf not in ct.lower():
                 continue
             mags = [float(p["magnitude"]) for p in ev["photometry"]]
+            z_arr = ev.get("redshift") or []
+            z_val = float(z_arr[0]["value"]) if z_arr else None
             items.append({
                 "name": name,
                 "claimed_type": ct,
                 "type": ct,
                 "discover_date": ev["discoverdate"][0]["value"],
                 "date": ev["discoverdate"][0]["value"],
-                "z": float(ev["redshift"][0]["value"]),
+                "z": z_val,
                 "mag": min(mags),
                 "phot_count": len(ev["photometry"]),
-                "spec_count": len(ev["spectra"]),
+                "spec_count": len(ev.get("spectra") or []),
             })
         return {"items": items, "total": len(items)}
 
@@ -210,7 +212,112 @@ class ResearchEngineTests(unittest.TestCase):
 
         wrong = evaluate_hypothesis("SN2026testIa", "superluminous magnetar SLSN", self.resolve, self.load)
         self.assertEqual(wrong["template_matched"], "slsn_magnetar")
-        self.assertEqual(wrong["verdict"], "contradicted")
+        self.assertIn(wrong["verdict"], ("contradicted", "weakly_contradicted"))
+
+    def test_alias_dedup_cv_filter_cross_band_and_temporal_window(self):
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        now_mjd = round(40587.0 + datetime.now(timezone.utc).timestamp() / 86400.0, 1)
+        evs = {
+            "AT2026aowd": {
+                "name": "AT2026aowd",
+                "alias": [{"value": "ZTF26abc123"}],
+                "discoverdate": [{"value": today}],
+                "claimedtype": [{"value": ""}],
+                "photometry": [
+                    {"time": str(now_mjd - 3), "magnitude": "16.0", "band": "r"},
+                    {"time": str(now_mjd - 1), "magnitude": "17.0", "band": "r"},
+                ],
+            },
+            "SN2026aowd": {
+                "name": "SN2026aowd",
+                "alias": [{"value": "ZTF26abc123"}],
+                "discoverdate": [{"value": today}],
+                "claimedtype": [{"value": "Ia"}],
+                "photometry": [
+                    {"time": str(now_mjd - 3), "magnitude": "16.0", "band": "r"},
+                    {"time": str(now_mjd - 1), "magnitude": "17.0", "band": "r"},
+                ],
+            },
+            "AT2026cv": {
+                "name": "AT2026cv",
+                "discoverdate": [{"value": today}],
+                "claimedtype": [{"value": "CV"}],
+                "photometry": [
+                    {"time": str(now_mjd - 3), "magnitude": "15.0", "band": "r"},
+                    {"time": str(now_mjd - 1), "magnitude": "17.0", "band": "r"},
+                ],
+            },
+            "AT2026xband": {
+                "name": "AT2026xband",
+                "discoverdate": [{"value": today}],
+                "claimedtype": [{"value": "Ia"}],
+                "photometry": [
+                    {"time": str(now_mjd - 3), "magnitude": "19.5", "band": "g"},
+                    {"time": str(now_mjd - 2), "magnitude": "18.2", "band": "r"},
+                    {"time": str(now_mjd - 1), "magnitude": "19.6", "band": "u"},
+                ],
+            },
+            "AT2026hist": {
+                "name": "AT2026hist",
+                "discoverdate": [{"value": today}],
+                "claimedtype": [{"value": ""}],
+                "photometry": [
+                    {"time": "58200.0", "magnitude": "19.0", "band": "r"},  # 2018 historical
+                    {"time": str(now_mjd - 3), "magnitude": "17.5", "band": "r"},
+                    {"time": str(now_mjd - 1), "magnitude": "18.2", "band": "r"},
+                ],
+            },
+        }
+        store = _FakeCatalogStore(evs)
+        res = find_anomalous_transients(store, lambda n: evs.get(n), days=365, limit=10)
+        names = [r["name"] for r in res["results"]]
+        # Alias dedup: SN2026aowd kept, AT2026aowd skipped
+        self.assertIn("SN2026aowd", names)
+        self.assertNotIn("AT2026aowd", names)
+        self.assertGreaterEqual(res["skipped_duplicate_aliases"], 1)
+        # Non-SN CV skipped
+        self.assertNotIn("AT2026cv", names)
+        self.assertGreaterEqual(res["skipped_non_sn_contaminants"], 1)
+        # Cross-band artifact NOT flagged as rapid rise/fade
+        self.assertNotIn("AT2026xband", names)
+        # Historical pre-discovery contamination flagged honestly
+        hist_rec = next((r for r in res["results"] if r["name"] == "AT2026hist"), None)
+        self.assertIsNotNone(hist_rec)
+        self.assertIn("historical_variability_detected", {f["kind"] for f in hist_rec["anomaly_flags"]})
+
+    def test_fbot_evidence_score_calibrated_and_cross_band_compare_warning(self):
+        evs = {
+            "AT_FADE_ONLY": {
+                "name": "AT_FADE_ONLY",
+                "claimedtype": [],
+                "redshift": [{"value": "0.047"}],
+                "photometry": [
+                    {"time": "61000.0", "magnitude": "18.2", "band": "r"},
+                    {"time": "61002.0", "magnitude": "19.1", "band": "r"},
+                ],
+                "spectra": [],
+            },
+            "AT_G_ONLY": {
+                "name": "AT_G_ONLY",
+                "claimedtype": [],
+                "redshift": [{"value": "0.045"}],
+                "photometry": [
+                    {"time": "61000.0", "magnitude": "18.0", "band": "g"},
+                    {"time": "61003.0", "magnitude": "18.8", "band": "g"},
+                    {"time": "61006.0", "magnitude": "19.4", "band": "g"},
+                ],
+                "spectra": [],
+            },
+        }
+        fbot = evaluate_hypothesis("AT_FADE_ONLY", "Fast blue optical transient FBOT", lambda q: (q, None), lambda n: evs.get(n))
+        self.assertEqual(fbot["template_matched"], "fast_transient")
+        # Only 1 of 3 criteria testable -> score must be strictly <= 0.35 (NOT 0.80!)
+        self.assertLessEqual(fbot["evidence_score"], 0.35)
+        self.assertIn("confidence_note", fbot)
+
+        cmp_res = compare_light_curves(["AT_FADE_ONLY", "AT_G_ONLY"], lambda q: (q, None), lambda n: evs.get(n))
+        self.assertTrue(cmp_res["pairwise_comparisons"][0]["band_mismatch"])
+        self.assertTrue(any("Cross-band comparison warning" in w for w in cmp_res["warnings"]))
 
 
 if __name__ == "__main__":

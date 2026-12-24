@@ -140,6 +140,38 @@ def _first_float(ev_data: dict, key: str) -> Tuple[Optional[float], Optional[flo
     return None, None
 
 
+_NON_SN_CONTAMINANT_RE = re.compile(
+    r"\b(cv|cataclysmic|varstar|variable|agn|qso|quasar|blazar|nova|lbv|star|galaxy|asteroid|mover)\b",
+    re.IGNORECASE,
+)
+
+
+def _iau_root_key(name: str) -> str:
+    """Normalize AT2026aowd / SN2026aowd / SN 2026aowd -> '2026AOWD' for alias deduplication."""
+    s = re.sub(r"\s+", "", (name or "").strip().upper())
+    return re.sub(r"^(SN|AT)", "", s)
+
+
+def _parse_date_to_mjd(date_str: Optional[str]) -> Optional[float]:
+    """Convert YYYY-MM-DD or YYYY/MM/DD to approximate MJD."""
+    if not date_str:
+        return None
+    s = str(date_str).strip().replace("/", "-")
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if not m:
+        return None
+    try:
+        dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+        # Unix epoch 1970-01-01 = MJD 40587.0
+        return round(40587.0 + dt.timestamp() / 86400.0, 2)
+    except Exception:
+        return None
+
+
+def _is_non_sn_contaminant(claimed_type: str) -> bool:
+    return bool(claimed_type and _NON_SN_CONTAMINANT_RE.search(claimed_type))
+
+
 def _canonical_class_family(claimed_type: str) -> str:
     t = (claimed_type or "").strip()
     if not t:
@@ -244,11 +276,21 @@ def _compute_distance_modulus(z: Optional[float], z_err: Optional[float] = None)
 
 
 def _photometric_summary(ev_data: dict, z: Optional[float], z_err: Optional[float] = None) -> Dict[str, Any]:
-    """Compute empirical peak, rise/fade rates, rebrightening, color, and M_peak."""
-    pts = _extract_detections(ev_data)
+    """Compute empirical peak, strictly single-band rise/fade/rebrightening, color, and M_peak."""
+    all_pts = _extract_detections(ev_data)
     mu, mu_err, dl_mpc = _compute_distance_modulus(z, z_err)
     ebv, ebv_err = _first_float(ev_data, "ebv")
     av = round(3.1 * ebv, 3) if ebv is not None else None
+
+    disc_mjd = _parse_date_to_mjd(_first_val(ev_data, "discoverdate"))
+    hist_pts = [p for p in all_pts if (disc_mjd is not None and p["mjd"] < disc_mjd - 180.0)]
+    historical_variability = len(hist_pts) > 0
+    # Restrict active transient calculations to [discover_mjd - 60d, +inf) when historical contamination exists
+    if historical_variability and disc_mjd is not None:
+        active_pts = [p for p in all_pts if p["mjd"] >= disc_mjd - 60.0]
+        pts = active_pts if active_pts else all_pts
+    else:
+        pts = all_pts
 
     if not pts:
         # Fallback to catalog maxappmag if photometry array is empty
@@ -256,10 +298,14 @@ def _photometric_summary(ev_data: dict, z: Optional[float], z_err: Optional[floa
         m_abs = round(m_cat - mu - (av or 0.0), 3) if (m_cat is not None and mu is not None) else None
         return {
             "detection_count": 0,
+            "total_detection_count": len(all_pts),
+            "historical_variability_detected": historical_variability,
+            "historical_pre_discovery_count": len(hist_pts),
             "m_peak": m_cat,
             "m_peak_err": m_cat_err,
             "peak_mjd": None,
             "peak_band": None,
+            "rate_band": None,
             "M_peak": m_abs,
             "M_peak_err": round(math.hypot(m_cat_err or 0.15, mu_err or 0.2), 3) if m_abs is not None else None,
             "distance_modulus": mu,
@@ -288,38 +334,53 @@ def _photometric_summary(ev_data: dict, z: Optional[float], z_err: Optional[floa
     span_days = round(pts[-1]["mjd"] - pts[0]["mjd"], 2)
     z_factor = (1.0 + z) if (z is not None and z > 0) else 1.0
 
-    # Same-band rise and fade rates around peak
-    same_band = [p for p in pts if p["band"] == peak_band]
-    use_pts = same_band if len(same_band) >= 3 else pts
-
-    pre = [p for p in use_pts if p["mjd"] < t_peak - 0.5]
-    post = [p for p in use_pts if p["mjd"] > t_peak + 1.0]
+    # STRICTLY single-band rise/fade/rebrightening — NEVER mix optical filters!
+    by_band: Dict[str, List[dict]] = {}
+    for p in pts:
+        if p["band"] != "unknown":
+            by_band.setdefault(p["band"], []).append(p)
+    rate_band = None
+    use_pts: List[dict] = []
+    if peak_band in by_band and len(by_band[peak_band]) >= 2:
+        rate_band = peak_band
+        use_pts = by_band[peak_band]
+    elif by_band:
+        best_b = max(by_band.keys(), key=lambda b: len(by_band[b]))
+        if len(by_band[best_b]) >= 2:
+            rate_band = best_b
+            use_pts = by_band[best_b]
 
     rise_rate = None
-    if pre:
-        first_pre = pre[0]
-        dt = (t_peak - first_pre["mjd"]) / z_factor
-        if dt >= 0.5:
-            rise_rate = round((first_pre["mag"] - m_peak) / dt, 4)
-
     fade_rate = None
-    if post:
-        # Use point closest to +15..+30 rest-frame days, or last point
-        target_post = min(post, key=lambda p: abs(((p["mjd"] - t_peak) / z_factor) - 20.0))
-        dt = (target_post["mjd"] - t_peak) / z_factor
-        if dt >= 1.0:
-            fade_rate = round((target_post["mag"] - m_peak) / dt, 4)
-
-    # Detect late-time rebrightening: after fading >= 0.4 mag from peak, does it brighten again?
     rebrightening_mag = 0.0
-    max_faint_after_peak = m_peak
-    for p in post:
-        if p["mag"] > max_faint_after_peak:
-            max_faint_after_peak = p["mag"]
-        elif (max_faint_after_peak - m_peak) >= 0.4:
-            drop_back = max_faint_after_peak - p["mag"]
-            if drop_back > rebrightening_mag:
-                rebrightening_mag = round(drop_back, 3)
+    if use_pts:
+        b_peak = min(use_pts, key=lambda p: p["mag"])
+        bt_peak = b_peak["mjd"]
+        bm_peak = b_peak["mag"]
+        pre = [p for p in use_pts if p["mjd"] < bt_peak - 0.5]
+        post = [p for p in use_pts if p["mjd"] > bt_peak + 1.0]
+
+        if pre:
+            first_pre = pre[0]
+            dt = (bt_peak - first_pre["mjd"]) / z_factor
+            if dt >= 0.5:
+                rise_rate = round((first_pre["mag"] - bm_peak) / dt, 4)
+
+        if post:
+            target_post = min(post, key=lambda p: abs(((p["mjd"] - bt_peak) / z_factor) - 20.0))
+            dt = (target_post["mjd"] - bt_peak) / z_factor
+            if dt >= 1.0:
+                fade_rate = round((target_post["mag"] - bm_peak) / dt, 4)
+
+        if len(use_pts) >= 3:
+            max_faint_after_peak = bm_peak
+            for p in post:
+                if p["mag"] > max_faint_after_peak:
+                    max_faint_after_peak = p["mag"]
+                elif (max_faint_after_peak - bm_peak) >= 0.4:
+                    drop_back = max_faint_after_peak - p["mag"]
+                    if drop_back > rebrightening_mag:
+                        rebrightening_mag = round(drop_back, 3)
 
     # Near-peak (g - r) color if available within +/- 3 days of peak
     g_near = [p["mag"] for p in pts if p["band"] == "g" and abs(p["mjd"] - t_peak) <= 3.0]
@@ -332,10 +393,14 @@ def _photometric_summary(ev_data: dict, z: Optional[float], z_err: Optional[floa
 
     return {
         "detection_count": len(pts),
+        "total_detection_count": len(all_pts),
+        "historical_variability_detected": historical_variability,
+        "historical_pre_discovery_count": len(hist_pts),
         "m_peak": m_peak,
         "m_peak_err": m_peak_err,
         "peak_mjd": t_peak,
         "peak_band": peak_band,
+        "rate_band": rate_band,
         "M_peak": m_abs,
         "M_peak_err": m_abs_err,
         "distance_modulus": mu,
@@ -360,7 +425,7 @@ def _safe_ledger_history(event_name: str, limit: int = 50) -> List[Dict[str, Any
         from ingest.event_ledger import get_event_history
         res = get_event_history(event_name, limit=limit)
         if isinstance(res, dict):
-            return list(res.get("changes") or res.get("records") or [])
+            return list(res.get("history") or res.get("changes") or res.get("records") or [])
     except Exception:
         pass
     return []
@@ -428,17 +493,48 @@ def find_anomalous_transients(
 
     anomalies: List[Dict[str, Any]] = []
     scanned = 0
+    skipped_duplicates = 0
+    skipped_non_sn = 0
+    seen_roots: set[str] = set()
+    seen_aliases: set[str] = set()
+
+    # Prefer SN-prefixed records over AT-prefixed records when both exist for the same object
+    candidates.sort(key=lambda r: (0 if str(r.get("name") or "").upper().startswith("SN") else 1))
 
     for row in candidates[:scan_limit]:
         name = str(row.get("name") or "").strip()
         if not name:
             continue
+        root = _iau_root_key(name)
+        if root and root in seen_roots:
+            skipped_duplicates += 1
+            continue
         ev_data = load_event_data(name)
         if not ev_data:
             continue
-        scanned += 1
+
+        # Check shared survey aliases (e.g. ZTF/ATLAS/Gaia IDs) to prevent duplicate scoring
+        ev_aliases = set()
+        for a in (ev_data.get("alias") or []):
+            av = a.get("value") if isinstance(a, dict) else a
+            if av:
+                norm_a = re.sub(r"\s+", "", str(av).strip().upper())
+                if len(norm_a) >= 5:
+                    ev_aliases.add(norm_a)
+                    ev_aliases.add(_iau_root_key(norm_a))
+        if ev_aliases & seen_aliases:
+            skipped_duplicates += 1
+            continue
+        if root:
+            seen_roots.add(root)
+        seen_aliases.update(ev_aliases)
 
         claimed_type = _first_val(ev_data, "claimedtype") or str(row.get("claimed_type") or row.get("type") or "")
+        if _is_non_sn_contaminant(claimed_type):
+            skipped_non_sn += 1
+            continue
+
+        scanned += 1
         family = _canonical_class_family(claimed_type)
         z, z_err = _first_float(ev_data, "redshift")
         if z is None and row.get("z") is not None:
@@ -506,14 +602,22 @@ def find_anomalous_transients(
                 })
                 score += 1.5
 
-        # Anomaly 3: Late-time rebrightening
+        # Anomaly 3: Late-time rebrightening (single-band, active window only)
         if ps["rebrightening_mag"] >= 0.5:
             flags.append({
                 "kind": "late_time_rebrightening",
                 "severity": "high",
-                "detail": f"Secondary brightening of {ps['rebrightening_mag']:.2f} mag detected after post-peak decline — strong indicator of episodic CSM shell interaction or light echo.",
+                "detail": f"Secondary single-band ({ps['rate_band']}) brightening of {ps['rebrightening_mag']:.2f} mag detected after post-peak decline — strong indicator of episodic CSM shell interaction or light echo.",
             })
             score += 2.8
+
+        # Caveat: Historical pre-discovery variability (>180d before discovery -> likely CV/AGN/variable star)
+        if ps.get("historical_variability_detected"):
+            flags.append({
+                "kind": "historical_variability_detected",
+                "severity": "warning",
+                "detail": f"{ps['historical_pre_discovery_count']} detection(s) precede discovery date by >180 days — likely recurring variable (CV, AGN, or LBV) rather than a new supernova; rates restricted to active window.",
+            })
 
         # Anomaly 4: Multi-source classification conflict in tri-temporal ledger
         ev_conflicts = conflict_map.get(name) or []
@@ -585,6 +689,8 @@ def find_anomalous_transients(
     return {
         "query": {"days": days, "limit": limit, "min_phot": min_phot, "cutoff_utc": cutoff_str},
         "scanned_candidates": scanned,
+        "skipped_duplicate_aliases": skipped_duplicates,
+        "skipped_non_sn_contaminants": skipped_non_sn,
         "anomalies_found": len(anomalies),
         "returned": len(top),
         "results": top,
@@ -1254,7 +1360,18 @@ def compare_light_curves(
                     overlap_diffs.append(v_oth - v_ref)
         rms_diff = round(math.sqrt(sum(d * d for d in overlap_diffs) / len(overlap_diffs)), 3) if overlap_diffs else None
 
+        band_mismatch = bool(
+            ref.get("band_used") and other.get("band_used") and ref["band_used"] != other["band_used"]
+        )
+        if band_mismatch:
+            warnings.append(
+                f"Cross-band comparison warning: {ref['name']} uses '{ref['band_used']}' while "
+                f"{other['name']} uses '{other['band_used']}'. Magnitude deltas and RMS include intrinsic color differences."
+            )
+
         summary_bits = []
+        if band_mismatch:
+            summary_bits.append(f"CROSS-BAND WARNING ({ref['band_used']} vs {other['band_used']})")
         if d_m is not None:
             brighter = "brighter" if d_m < 0 else "fainter"
             summary_bits.append(f"{other['name']} is {abs(d_m):.2f} mag {brighter} at peak than {ref['name']}")
@@ -1267,6 +1384,9 @@ def compare_light_curves(
         comparisons.append({
             "reference": ref["name"],
             "compared": other["name"],
+            "reference_band": ref.get("band_used"),
+            "compared_band": other.get("band_used"),
+            "band_mismatch": band_mismatch,
             "delta_M_peak_mag": d_m,
             "delta_dm15_mag": d_dm15,
             "delta_tau_rise_days": d_trise,
@@ -1466,16 +1586,23 @@ def evaluate_hypothesis(
 
     elif template == "fast_transient":
         if ps["rise_rate_mag_per_day"] is not None:
-            add_test("Rapid rise rate", ps["rise_rate_mag_per_day"], ">= 0.45 mag/d", "supports" if ps["rise_rate_mag_per_day"] >= 0.45 else "contradicts")
+            add_test("Rapid rise rate (same-band)", ps["rise_rate_mag_per_day"], ">= 0.45 mag/d", "supports" if ps["rise_rate_mag_per_day"] >= 0.45 else "contradicts")
         else:
-            add_test("Rapid rise rate", None, ">= 0.45 mag/d", "untested")
-            missing_obs.append("Pre-peak high-cadence photometry to constrain rise timescale.")
+            add_test("Rapid rise rate (same-band)", None, ">= 0.45 mag/d", "untested")
+            missing_obs.append("Pre-peak same-band high-cadence photometry to constrain rise timescale.")
         if ps["fade_rate_mag_per_day"] is not None:
-            add_test("Rapid decline rate", ps["fade_rate_mag_per_day"], ">= 0.15 mag/d", "supports" if ps["fade_rate_mag_per_day"] >= 0.15 else "contradicts")
+            add_test("Rapid decline rate (same-band)", ps["fade_rate_mag_per_day"], ">= 0.15 mag/d", "supports" if ps["fade_rate_mag_per_day"] >= 0.15 else "contradicts")
         elif dm15 is not None:
             add_test("Fast delta_m15", dm15, ">= 2.0 mag", "supports" if dm15 >= 2.0 else "contradicts")
         else:
-            add_test("Rapid decline rate", None, ">= 0.15 mag/d", "untested")
+            add_test("Rapid decline rate (same-band)", None, ">= 0.15 mag/d", "untested")
+        if ps["peak_color_g_minus_r"] is not None:
+            add_test("Blue near-peak color (g-r)", ps["peak_color_g_minus_r"], "(g-r) <= 0.1 mag", "supports" if ps["peak_color_g_minus_r"] <= 0.1 else "contradicts")
+        elif t_eff_peak is not None:
+            add_test("Hot blackbody temperature", f"{t_eff_peak} K", "T_eff >= 12000 K", "supports" if t_eff_peak >= 12000.0 else "contradicts")
+        else:
+            add_test("Blue color / hot SED", None, "(g-r) <= 0.1 mag or T_eff >= 12000 K", "untested")
+            missing_obs.append("Simultaneous multi-band (g, r, u/UV) photometry near peak to verify blue color / hot blackbody required for FBOT.")
 
     elif template == "heavy_host_dust":
         env = CLASS_REFERENCE_ENVELOPES.get(family)
@@ -1523,32 +1650,37 @@ def evaluate_hypothesis(
     n_sup = sum(1 for t in tests if t["status"] == "supports")
     n_con = sum(1 for t in tests if t["status"] == "contradicts")
     n_tot = n_sup + n_con
+    n_all = max(1, len(tests))
+    tested_ratio = round(n_tot / n_all, 2)
 
     if n_tot == 0:
         verdict = "inconclusive"
-        confidence = 0.0
-    elif n_con == 0 and n_sup >= 2:
+        evidence_score = 0.0
+    elif n_con == 0 and n_sup >= 2 and tested_ratio >= 0.5:
         verdict = "supported"
-        confidence = round(min(0.95, 0.55 + 0.15 * n_sup), 2)
-    elif n_sup == 0 and n_con >= 2:
+        evidence_score = round(min(0.9, (0.45 + 0.15 * n_sup) * tested_ratio), 2)
+    elif n_sup == 0 and n_con >= 2 and tested_ratio >= 0.5:
         verdict = "contradicted"
-        confidence = round(min(0.95, 0.55 + 0.15 * n_con), 2)
+        evidence_score = round(min(0.9, (0.45 + 0.15 * n_con) * tested_ratio), 2)
     elif n_sup > n_con:
         verdict = "partially_supported"
-        confidence = round(0.45 + 0.35 * (n_sup / n_tot), 2)
+        evidence_score = round(min(0.75, (0.35 + 0.40 * (n_sup / n_tot)) * tested_ratio), 2)
     elif n_con > n_sup:
-        verdict = "contradicted"
-        confidence = round(0.45 + 0.35 * (n_con / n_tot), 2)
+        verdict = "contradicted" if n_con >= 2 else "weakly_contradicted"
+        evidence_score = round(min(0.75, (0.35 + 0.40 * (n_con / n_tot)) * tested_ratio), 2)
     else:
         verdict = "inconclusive"
-        confidence = 0.4
+        evidence_score = round(0.35 * tested_ratio, 2)
 
     return {
         "event": canon,
         "hypothesis": hypothesis,
         "template_matched": template,
         "verdict": verdict,
-        "confidence": confidence,
+        "evidence_score": evidence_score,
+        "confidence": evidence_score,
+        "confidence_note": "Heuristic evidence-coverage score scaled by fraction of criteria actually testable; NOT a calibrated Bayesian posterior probability.",
+        "criteria_tested_ratio": tested_ratio,
         "tests_evaluated": tests,
         "supporting_count": n_sup,
         "contradicting_count": n_con,

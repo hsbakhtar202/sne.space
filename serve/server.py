@@ -2690,19 +2690,40 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                 limit = int(args.get("limit", 500))
                 bands_req = {b.lower() for b in args.get("bands", [])} if args.get("bands") else None
                 pts = []
+                det_count = 0
+                ul_count = 0
                 for p in photometry:
                     b = p.get("band", "")
                     if bands_req and b.lower() not in bands_req:
                         continue
-                    pts.append({
+                    is_ul = p.get("upperlimit") in (True, "true", "True", 1, "1")
+                    if is_ul:
+                        ul_count += 1
+                    else:
+                        det_count += 1
+                    pt_obj = {
                         "time_mjd": p.get("time"),
                         "magnitude": p.get("magnitude"),
                         "band": b,
-                        "telescope": p.get("telescope", p.get("instrument", ""))
-                    })
+                        "upperlimit": is_ul,
+                        "telescope": p.get("telescope", p.get("instrument", "")),
+                    }
+                    if p.get("e_magnitude") not in (None, ""):
+                        pt_obj["e_magnitude"] = p.get("e_magnitude")
+                    if p.get("system") not in (None, ""):
+                        pt_obj["system"] = p.get("system")
+                    if p.get("source") not in (None, ""):
+                        pt_obj["source"] = p.get("source")
+                    pts.append(pt_obj)
                     if len(pts) >= limit:
                         break
-                res = {"name": canon_name, "points": pts, "total_catalog_points": len(photometry)}
+                res = {
+                    "name": canon_name,
+                    "points": pts,
+                    "detections_count": det_count,
+                    "upper_limits_count": ul_count,
+                    "total_catalog_points": len(photometry),
+                }
 
         elif tool_name in ("get_spectrum", "get_spectra"):
             name = str(args.get("name", args.get("q", ""))).strip()
