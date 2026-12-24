@@ -761,8 +761,7 @@ def find_similar_events(
         evidence_coverage = round(quant_count / len(target_quant_dims), 3) if target_quant_dims else 0.5
         sim_score = round((1.0 / (1.0 + phys_dist)) * evidence_coverage, 4)
 
-        local_phot = _has_local_phot(cand_name)
-        item_out: Dict[str, Any] = {
+        scored.append({
             "name": cand_name,
             "claimed_type": c_type or "Unclassified",
             "class_family": c_family,
@@ -772,7 +771,7 @@ def find_similar_events(
             "evidence_coverage": evidence_coverage,
             "matched_dimensions": matched_dims,
             "missing_dimensions": missing_dims,
-            "photometry_available": local_phot,
+            "photometry_available": False,
             "discover_date": row.get("discover_date") or row.get("date"),
             "redshift": c_z,
             "m_peak": c_mag,
@@ -781,14 +780,17 @@ def find_similar_events(
             "delta_log10_z": delta_log_z,
             "phot_count": int(row.get("phot_count") or row.get("phot") or 0),
             "spec_count": int(row.get("spec_count") or row.get("spec") or 0),
-        }
-        if local_phot:
-            item_out["compare_url"] = f"/api/research/compare?events={canon},{cand_name}"
-        scored.append(item_out)
+        })
 
-    # Sort primarily by similarity_score, breaking ties in favor of locally comparable light curves & photometry count
-    scored.sort(key=lambda x: (-x["similarity_score"], not x["photometry_available"], -x["phot_count"]))
-    top = scored[:limit]
+    # Sort first, then check local photometry availability ONLY on the top candidates (avoids 500x disk stats)
+    scored.sort(key=lambda x: (-x["similarity_score"], -x["phot_count"]))
+    shortlist = scored[: max(limit * 2, 20)]
+    for item in shortlist:
+        local_phot = _has_local_phot(item["name"])
+        item["photometry_available"] = local_phot
+        if local_phot:
+            item["compare_url"] = f"/api/research/compare?events={canon},{item['name']}"
+    top = shortlist[:limit]
 
     # Enrich top 5 locally-available analogs with exact Bazin delta_m15 comparison when target has a Bazin fit
     if dm15_t is not None:
