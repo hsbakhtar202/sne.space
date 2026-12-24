@@ -592,7 +592,7 @@ function _fmt_field_val($field): string {
           toolautosubmit
           tool-autosubmit
           role="search" 
-          onsubmit="if(event.agentInvoked){console.log('[WebMCP] Agent submit');} event.preventDefault(); var q=this.q.value.trim(); if(q) window.location.href='/sne/'+encodeURIComponent(q)+'/';">
+          onsubmit="if(event.agentInvoked){return;} event.preventDefault(); var q=this.q.value.trim(); if(q) window.location.href='/sne/'+encodeURIComponent(q)+'/';">
       <input type="search" name="q" 
              placeholder="Search 110k+ supernovae (e.g. SN 2023ixf)..." 
              aria-label="Search supernovae" 
@@ -936,6 +936,18 @@ function _fmt_field_val($field): string {
   </main>
   <footer class="site-footer" style="padding:1.2rem 1rem;text-align:center;font-size:0.85rem;color:#888;border-top:1px solid #e5e5e5;margin-top:2rem;">
     <p><strong>sne.space</strong> is an independently operated supernova &amp; transient catalog, maintained by the sne.space project &mdash; <a href="mailto:hsbakhtar202@gmail.com">hsbakhtar202@gmail.com</a>. It is not affiliated with, endorsed by, or a continuation of any prior catalog or institution.</p>
+    <p style="margin-top:0.5rem;font-size:0.78rem;color:#666;">
+      <strong>API &amp; AI Agents (Zero-Auth GET / MCP):</strong>
+      <a href="/llms.txt">/llms.txt</a> &middot;
+      <a href="/mcp">/mcp</a> &middot;
+      <a href="/api/search?q=SN2023ixf">/api/search?q=SN2023ixf</a> &middot;
+      <a href="/api/event?name=SN2023ixf">/api/event?name=SN2023ixf</a> &middot;
+      <a href="/api/recent">/api/recent</a> &middot;
+      <a href="/api/changes">/api/changes</a> &middot;
+      <a href="/api/board">/api/board</a> &middot;
+      <a href="/.well-known/webmcp">/.well-known/webmcp</a> &middot;
+      <a href="/.well-known/openapi.json">/.well-known/openapi.json</a>
+    </p>
   </footer>
 <script src="/assets/catalog-table.js?v=2"></script>
 <script src="/assets/webmcp.js"></script>

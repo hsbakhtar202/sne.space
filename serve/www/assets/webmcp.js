@@ -10,17 +10,47 @@
 
   var TOOL_REGISTRY = {};
 
-  // 1. ModelContext Polyfill / Container Setup
-  var activeContext = {};
+  // 1. Native-Safe ModelContext Detection (NEVER overwrite a read-only native navigator.modelContext)
+  var nativeNavCtx = (typeof navigator !== 'undefined' && navigator.modelContext && typeof navigator.modelContext.registerTool === 'function')
+    ? navigator.modelContext
+    : null;
+  var nativeDocCtx = (typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.registerTool === 'function')
+    ? document.modelContext
+    : null;
+
+  var polyfillCtx = {
+    tools: TOOL_REGISTRY,
+    listTools: function() { return Object.values(TOOL_REGISTRY); },
+    getTools: function() { return Object.values(TOOL_REGISTRY); },
+    callTool: async function(name, args) {
+      var t = TOOL_REGISTRY[name];
+      if (!t) throw new Error("WebMCP Tool '" + name + "' not found.");
+      return await t.execute(args || {});
+    },
+    requestUserInteraction: async function(options) {
+      console.log('[WebMCP] modelContext.requestUserInteraction called:', options);
+      return true;
+    }
+  };
+  polyfillCtx.executeTool = polyfillCtx.callTool;
+
   if (typeof window !== 'undefined') {
-    window.modelContext = window.modelContext || activeContext;
-    activeContext = window.modelContext;
+    window.__sneWebMCP = polyfillCtx;
+    if (!window.modelContext) {
+      try { window.modelContext = nativeNavCtx || nativeDocCtx || polyfillCtx; } catch (e) {}
+    }
   }
-  if (typeof document !== 'undefined') {
-    document.modelContext = document.modelContext || activeContext;
+  if (typeof document !== 'undefined' && !document.modelContext) {
+    try { document.modelContext = nativeNavCtx || polyfillCtx; } catch (e) {}
   }
-  if (typeof navigator !== 'undefined') {
-    navigator.modelContext = navigator.modelContext || activeContext;
+  if (typeof navigator !== 'undefined' && !navigator.modelContext) {
+    try {
+      Object.defineProperty(navigator, 'modelContext', {
+        value: polyfillCtx,
+        configurable: true,
+        writable: false
+      });
+    } catch (e) {}
   }
 
   // 2. Human-in-the-Loop & AI Agent Consent Handling (W3C WebMCP Standard)
@@ -31,30 +61,16 @@
       }
       var form = event.target;
       if (form && (form.hasAttribute('toolsensitive') || form.getAttribute('tool-sensitive') === 'true')) {
-        if (typeof navigator !== 'undefined' && navigator.modelContext && typeof navigator.modelContext.requestUserInteraction === 'function') {
-          navigator.modelContext.requestUserInteraction({
-            prompt: 'Confirm action: ' + (form.getAttribute('tooldescription') || form.getAttribute('toolname'))
-          });
-        } else if (typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.requestUserInteraction === 'function') {
-          document.modelContext.requestUserInteraction({
-            prompt: 'Confirm action: ' + (form.getAttribute('tooldescription') || form.getAttribute('toolname'))
-          });
+        var ctx = nativeNavCtx || nativeDocCtx || polyfillCtx;
+        if (ctx && typeof ctx.requestUserInteraction === 'function') {
+          try {
+            ctx.requestUserInteraction({
+              prompt: 'Confirm action: ' + (form.getAttribute('tooldescription') || form.getAttribute('toolname'))
+            });
+          } catch (e) {}
         }
       }
     });
-  }
-
-  // Ensure requestUserInteraction is available on active modelContext
-  var defaultReqUserInteraction = async function(options) {
-    console.log('[WebMCP] modelContext.requestUserInteraction called:', options);
-    return true;
-  };
-
-  if (typeof navigator !== 'undefined' && navigator.modelContext && typeof navigator.modelContext.requestUserInteraction !== 'function') {
-    navigator.modelContext.requestUserInteraction = defaultReqUserInteraction;
-  }
-  if (typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.requestUserInteraction !== 'function') {
-    document.modelContext.requestUserInteraction = defaultReqUserInteraction;
   }
 
   // 3. Chrome Built-in AI (Gemini Nano) Prompt API Integration
@@ -106,7 +122,18 @@
     } catch (e) {}
   }
 
-  // 5. Register Tool Helper (Dual registration with document.modelContext & navigator.modelContext)
+  // 5. Register Tool Helper (Native-safe registration with navigator.modelContext / document.modelContext)
+  var DECLARATIVE_TOOL_NAMES = {};
+  if (typeof document !== 'undefined') {
+    try {
+      var existingForms = document.querySelectorAll('form[toolname], form[tool-name]');
+      existingForms.forEach(function(f) {
+        var n = f.getAttribute('toolname') || f.getAttribute('tool-name');
+        if (n) DECLARATIVE_TOOL_NAMES[n] = true;
+      });
+    } catch (e) {}
+  }
+
   function registerTool(tool) {
     if (!tool || !tool.name) return;
     TOOL_REGISTRY[tool.name] = tool;
@@ -128,32 +155,44 @@
       };
     }
 
-    [document.modelContext, navigator.modelContext, window.modelContext].forEach(function(ctx) {
-      if (ctx) {
-        if (!ctx.tools) ctx.tools = TOOL_REGISTRY;
-        ctx.listTools = function() { return Object.values(TOOL_REGISTRY); };
-        ctx.getTools = function() { return Object.values(TOOL_REGISTRY); };
-        ctx.callTool = async function(name, args) {
-          var t = TOOL_REGISTRY[name];
-          if (!t) throw new Error("WebMCP Tool '" + name + "' not found.");
-          return await t.execute(args || {});
-        };
-        ctx.executeTool = ctx.callTool;
-      }
-    });
-
-    if (typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.registerTool === 'function') {
-      try {
-        var pDoc = document.modelContext.registerTool(tool);
-        if (pDoc && typeof pDoc.then === 'function') pDoc.catch(function() {});
-      } catch (err) {}
+    // Native WebMCP registration: skip names already auto-registered by declarative <form toolname="...">
+    // so Chrome does not throw InvalidStateError for duplicate tool names.
+    if (DECLARATIVE_TOOL_NAMES[tool.name]) {
+      return;
     }
 
-    if (typeof navigator !== 'undefined' && navigator.modelContext && typeof navigator.modelContext.registerTool === 'function') {
+    var nativeDescriptor = {
+      name: tool.name,
+      description: tool.description || tool.name,
+      inputSchema: tool.inputSchema || { type: 'object', properties: {} },
+      annotations: tool.annotations || { readOnlyHint: true },
+      execute: async function(input) {
+        var out = await tool.execute(input || {});
+        if (out && typeof out === 'object' && Array.isArray(out.content)) {
+          return out;
+        }
+        return {
+          content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out) }]
+        };
+      }
+    };
+
+    var primaryNative = nativeNavCtx || nativeDocCtx;
+    if (primaryNative && typeof primaryNative.registerTool === 'function') {
       try {
-        var pNav = navigator.modelContext.registerTool(tool);
-        if (pNav && typeof pNav.then === 'function') pNav.catch(function() {});
-      } catch (err) {}
+        var p = primaryNative.registerTool(nativeDescriptor);
+        if (p && typeof p.then === 'function') {
+          p.catch(function(err) {
+            if (err && err.name !== 'InvalidStateError') {
+              console.warn('[WebMCP] registerTool rejected for', tool.name, err);
+            }
+          });
+        }
+      } catch (err) {
+        if (err && err.name !== 'InvalidStateError') {
+          console.warn('[WebMCP] registerTool failed for', tool.name, err);
+        }
+      }
     }
   }
 
@@ -729,6 +768,124 @@
   });
 
   // ==========================================
+  // TOOL 13: get_recent_changes
+  // ==========================================
+  registerTool({
+    name: 'get_recent_changes',
+    title: 'Get Recent Catalog Changes',
+    description: 'Query the tri-temporal event change ledger for recent catalog mutations (ingestions, reclassifications, discoveries, updates).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Maximum changes to return (default: 50, max: 200)' },
+        change_type: { type: 'string', description: 'Optional filter: ingested, updated, reclassified, conflict, corrected' },
+        source: { type: 'string', description: 'Optional source filter (e.g. TNS, Fink, ALeRCE, WISeREP, ASAS-SN)' }
+      }
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var params = new URLSearchParams();
+      if (args && args.limit) params.set('limit', String(args.limit));
+      if (args && args.change_type) params.set('change_type', String(args.change_type));
+      if (args && args.source) params.set('source', String(args.source));
+      var res = await fetch('/api/changes?' + params.toString());
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
+  // TOOL 14: get_event_history
+  // ==========================================
+  registerTool({
+    name: 'get_event_history',
+    title: 'Get Event Change History',
+    description: 'Retrieve the full chronological change ledger and provenance history for a specific supernova or transient.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        event: { type: 'string', description: 'Event name (e.g. SN2023ixf, AT2026amxn)' },
+        limit: { type: 'number', description: 'Maximum records to return (default: 50)' }
+      },
+      required: ['event']
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var ev = (args && (args.event || args.name)) || '';
+      if (!ev) return JSON.stringify({ error: "Missing required 'event' argument" });
+      var q = (args && args.limit) ? ('?limit=' + encodeURIComponent(args.limit)) : '';
+      var res = await fetch('/api/changes/' + encodeURIComponent(ev) + q);
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
+  // TOOL 15: get_reclassifications
+  // ==========================================
+  registerTool({
+    name: 'get_reclassifications',
+    title: 'Get Recent Reclassifications',
+    description: 'List supernovae and transients whose spectral classification recently changed (e.g. AT -> SN Ia or II -> IIn).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Maximum reclassifications to return (default: 50)' }
+      }
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var limit = (args && args.limit) || 50;
+      var res = await fetch('/api/changes/reclassifications?limit=' + encodeURIComponent(limit));
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
+  // TOOL 16: get_changes_since
+  // ==========================================
+  registerTool({
+    name: 'get_changes_since',
+    title: 'Get Changes Since Timestamp',
+    description: 'Poll catalog changes committed after a given ISO-8601 UTC timestamp for incremental agent synchronization.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: { type: 'string', description: 'ISO-8601 UTC timestamp (e.g. 2026-12-23T00:00:00Z)' },
+        limit: { type: 'number', description: 'Maximum records to return (default: 100)' }
+      },
+      required: ['since']
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var since = (args && args.since) || '';
+      if (!since) return JSON.stringify({ error: "Missing required 'since' argument" });
+      var limit = (args && args.limit) || 100;
+      var res = await fetch('/api/changes/since?since=' + encodeURIComponent(since) + '&limit=' + encodeURIComponent(limit));
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
+  // TOOL 17: get_conflicting_observations
+  // ==========================================
+  registerTool({
+    name: 'get_conflicting_observations',
+    title: 'Get Conflicting Observations',
+    description: 'List events with conflicting multi-source classifications, redshifts, or coordinates flagged by the ledger.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Maximum conflicts to return (default: 50)' }
+      }
+    },
+    annotations: { readOnlyHint: true },
+    execute: async function(args) {
+      var limit = (args && args.limit) || 50;
+      var res = await fetch('/api/changes/conflicts?limit=' + encodeURIComponent(limit));
+      return JSON.stringify(await res.json());
+    }
+  });
+
+  // ==========================================
   // 6. Declarative WebMCP Form Bridge
   // ==========================================
   function initDeclarativeTools() {
@@ -752,13 +909,23 @@
       return null;
     }
 
-    // Intercept agent-invoked submissions
+    // Intercept agent-invoked submissions and return structured result via event.respondWith()
     document.addEventListener('submit', function(event) {
       var form = event.target;
       if (form && (form.hasAttribute('toolname') || form.getAttribute('tool-name'))) {
         if (event.agentInvoked) {
           event.preventDefault();
-          handleAgentFormExecution(form);
+          var resultPromise = handleAgentFormExecution(form).then(function(out) {
+            if (out && typeof out === 'object' && Array.isArray(out.content)) {
+              return out;
+            }
+            return {
+              content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out) }]
+            };
+          });
+          if (typeof event.respondWith === 'function') {
+            event.respondWith(resultPromise);
+          }
         }
       }
     });

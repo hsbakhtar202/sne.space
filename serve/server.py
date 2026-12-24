@@ -4576,16 +4576,33 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:
                 rpc_req = {}
 
-            req_id = rpc_req.get("id", 1)
+            req_id = rpc_req.get("id")
             method = rpc_req.get("method", "")
             meta["mcp_source"] = "json-rpc"
 
+            # MCP Streamable HTTP spec: JSON-RPC notifications (no id, or notifications/*)
+            # must be acknowledged with 202 Accepted and an empty body, never -32601.
+            if method.startswith("notifications/") or (method and "id" not in rpc_req and method not in ("initialize", "tools/list", "tools/call", "tool/call", "ping")):
+                self._send(202, "application/json; charset=utf-8", b"", {"Cache-Control": "no-store"})
+                return
+
+            if req_id is None:
+                req_id = 1
+
+            if method == "ping":
+                resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+                self._send(200, "application/json; charset=utf-8", json.dumps(resp).encode("utf-8"))
+                return
+
             if method == "initialize":
+                client_proto = str((rpc_req.get("params") or {}).get("protocolVersion") or "").strip()
+                supported_protos = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+                negotiated_proto = client_proto if client_proto in supported_protos else "2025-03-26"
                 resp = {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "protocolVersion": "2024-11-05",
+                        "protocolVersion": negotiated_proto,
                         "capabilities": {
                             "tools": {"listChanged": True}
                         },
@@ -5112,12 +5129,20 @@ class Handler(SimpleHTTPRequestHandler):
                         args_dict[k] = vals[0]
                 return args_dict
 
+            if method == "ping":
+                resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+                self._send(200, "application/json; charset=utf-8", json.dumps(resp, indent=2).encode("utf-8"), {"Cache-Control": "no-cache"})
+                return
+
             if method == "initialize":
+                client_proto = query.get("protocolVersion", [""])[0].strip()
+                supported_protos = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+                negotiated_proto = client_proto if client_proto in supported_protos else "2025-03-26"
                 resp = {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "protocolVersion": "2024-11-05",
+                        "protocolVersion": negotiated_proto,
                         "capabilities": {"tools": {"listChanged": True}},
                         "serverInfo": {"name": "sne-space-mcp", "version": "1.0.0"},
                     },
@@ -5633,6 +5658,32 @@ class Handler(SimpleHTTPRequestHandler):
             else:
                 self._send(503, "application/json", b'{"error":"CatalogEngine not initialized"}')
                 return
+
+        # Single-Event Compact Dossier API (also backs declarative WebMCP get_supernova_data form):
+        #   GET /api/event?name=SN2023ixf
+        if path in ("/api/event", "/api/event/"):
+            ev_q = (
+                query.get("name", [""])[0]
+                or query.get("event", [""])[0]
+                or query.get("q", [""])[0]
+            ).strip()
+            if not ev_q:
+                self._send(
+                    400,
+                    "application/json; charset=utf-8",
+                    b'{"error":"Missing required \'name\' query parameter (e.g. /api/event?name=SN2023ixf)"}',
+                )
+                return
+            meta = self._get_request_meta()
+            res = _execute_mcp_tool_by_name("get_supernova", {"name": ev_q}, meta)
+            code = 404 if isinstance(res, dict) and "error" in res else 200
+            self._send(
+                code,
+                "application/json; charset=utf-8",
+                json.dumps(res, indent=2).encode("utf-8"),
+                {"Cache-Control": "public, max-age=120"},
+            )
+            return
 
         # Recent Supernova Discoveries API: /api/recent, /api/recent-discoveries
         if path in ("/api/recent", "/api/recent-discoveries"):

@@ -4302,6 +4302,18 @@ def render_pro_cockpit(
     calcObservability();
   </script>
 
+  <footer class="agent-api-discovery" style="max-width:1280px;margin:1.5rem auto 2rem;padding:0.85rem 1.1rem;border-top:1px solid rgba(148,163,184,0.2);font-size:0.78rem;color:#94a3b8;line-height:1.6;">
+    <strong>API &amp; Agent Endpoints for {html_lib.escape(name)} (Zero-Auth GET / MCP):</strong>
+    <a href="/api/event?name={quoted_name}" style="color:#38bdf8;">/api/event?name={quoted_name}</a> &middot;
+    <a href="/sne/{quoted_name}.json" style="color:#38bdf8;">/sne/{quoted_name}.json</a> &middot;
+    <a href="/sne/{quoted_name}.csv" style="color:#38bdf8;">/sne/{quoted_name}.csv</a> &middot;
+    <a href="/api/changes/{quoted_name}" style="color:#38bdf8;">/api/changes/{quoted_name}</a> &middot;
+    <a href="/api/board/{quoted_name}" style="color:#38bdf8;">/api/board/{quoted_name}</a> &middot;
+    <a href="/api/mcp/call/get_supernova?name={quoted_name}" style="color:#38bdf8;">/api/mcp/call/get_supernova?name={quoted_name}</a> &middot;
+    <a href="/mcp" style="color:#38bdf8;">/mcp</a> &middot;
+    <a href="/llms.txt" style="color:#38bdf8;">/llms.txt</a>
+  </footer>
+
   <!-- WebMCP In-Browser Agentic Tools -->
   <script src="/assets/webmcp.js"></script>
 </body>
