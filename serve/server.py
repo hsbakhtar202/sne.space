@@ -3003,6 +3003,9 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                 cc = args.get("cross_class", False)
                 if isinstance(cc, str):
                     cc = cc.strip().lower() in ("1", "true", "yes")
+                def _has_local_ev(ev_name: str) -> bool:
+                    _, fp = _find_event_file_direct(ev_name)
+                    return bool(fp and fp.is_file())
                 res = _research_similar(
                     name,
                     _resolve_event,
@@ -3010,6 +3013,7 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                     _get_catalog_store(),
                     limit=int(args.get("limit", 10)),
                     cross_class=bool(cc),
+                    has_event_file=_has_local_ev,
                 )
 
         elif tool_name == "get_classification_evidence":
@@ -3046,7 +3050,13 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                 except Exception:
                     return None
             band_arg = str(args.get("band") or "").strip() or None
-            res = _research_compare(ev_list, _resolve_event, _load_ev_json, band=band_arg)
+            res = _research_compare(
+                ev_list,
+                _resolve_event,
+                _load_ev_json,
+                band=band_arg,
+                catalog_store=_get_catalog_store(),
+            )
 
         elif tool_name == "evaluate_hypothesis":
             from serve.research_engine import evaluate_hypothesis as _research_eval

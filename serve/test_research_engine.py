@@ -121,20 +121,72 @@ class ResearchEngineTests(unittest.TestCase):
         self.assertIn("uncertainty", res)
 
     def test_find_similar_events(self):
-        res = find_similar_events("SN2026testIa", self.resolve, self.load, self.store, limit=5)
+        # Add a candidate missing BOTH z and mag — must NOT receive similarity_score=1.0
+        class _StoreWithMissing(_FakeCatalogStore):
+            def query(self, **kwargs):
+                res = super().query(**kwargs)
+                res["items"].append({
+                    "name": "SN_NO_DATA",
+                    "claimed_type": "Ia",
+                    "type": "Ia",
+                    "discover_date": "2010-01-01",
+                    "z": None,
+                    "mag": None,
+                    "phot_count": 0,
+                    "spec_count": 0,
+                })
+                return res
+
+        res = find_similar_events(
+            "SN2026testIa", self.resolve, self.load, _StoreWithMissing(self.events), limit=5
+        )
         self.assertNotIn("error", res)
         self.assertEqual(res["target"]["name"], "SN2026testIa")
-        self.assertGreaterEqual(len(res["similar_events"]), 1)
+        names = [e["name"] for e in res["similar_events"]]
+        self.assertNotIn("SN_NO_DATA", names)
+        self.assertGreaterEqual(res["skipped_insufficient_evidence"], 1)
         self.assertEqual(res["similar_events"][0]["name"], "SN2011fe_sim")
+        self.assertLess(res["similar_events"][0]["similarity_score"], 1.0)
+        self.assertEqual(res["similar_events"][0]["evidence_coverage"], 1.0)
+        self.assertTrue(res["similar_events"][0]["photometry_available"])
         self.assertIn("compare_url", res["similar_events"][0])
 
     def test_get_classification_evidence(self):
         res = get_classification_evidence("SN2026testIa", self.resolve, self.load)
         self.assertEqual(res["primary_classification"], "Ia")
-        self.assertEqual(res["consistency_status"], "consistent")
+        self.assertIn(res["consistency_status"], ("verified_consistent", "partially_consistent"))
+        self.assertIn("evidence_completeness", res)
+        # No spectra and no ledger history -> must explicitly appear in missing_evidence & unavailable_domains
+        self.assertIn("spectroscopy", res["evidence_completeness"]["unavailable_domains"])
+        self.assertIn("ledger_history", res["evidence_completeness"]["unavailable_domains"])
+        self.assertGreater(len(res["missing_evidence"]), 0)
         self.assertGreaterEqual(len(res["supporting_evidence"]), 2)
         self.assertEqual(len(res["contradicting_evidence"]), 0)
         self.assertIn("sources", res)
+
+    def test_compare_light_curves_metadata_fallback(self):
+        class _MetaStore(_FakeCatalogStore):
+            def get_meta(self, raw_name):
+                if raw_name == "SN2004dj":
+                    return {
+                        "name": "SN2004dj",
+                        "claimedtype": [{"value": "II P"}],
+                        "redshift": [{"value": "0.000456"}],
+                        "maxappmag": [{"value": "10.69"}],
+                        "ebv": [{"value": "0.0345"}],
+                    }
+                return None
+
+        res = compare_light_curves(
+            ["SN2026testIa", "SN2004dj"],
+            self.resolve,
+            self.load,
+            catalog_store=_MetaStore(self.events),
+        )
+        self.assertNotIn("error", res)
+        self.assertEqual(len(res["events"]), 2)
+        self.assertEqual(res["events"][1]["photometry_status"], "metadata_only")
+        self.assertGreater(len(res["warnings"]), 0)
 
     def test_compare_light_curves(self):
         res = compare_light_curves(["SN2026testIa", "SN2011fe_sim"], self.resolve, self.load, band="r")

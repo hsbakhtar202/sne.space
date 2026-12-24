@@ -4317,7 +4317,7 @@ def render_pro_cockpit(
   </footer>
 
   <!-- WebMCP In-Browser Agentic Tools -->
-  <script src="/assets/webmcp.js"></script>
+  <script src="/assets/webmcp.js?v=3"></script>
 </body>
 </html>"""
     return html
@@ -6621,7 +6621,7 @@ def render_story_mode(
     }};
   </script>
   <!-- WebMCP In-Browser Agentic Tools -->
-  <script src="/assets/webmcp.js"></script>
+  <script src="/assets/webmcp.js?v=3"></script>
   <button id="btn-back-to-top" onclick="window.scrollTo({{top: 0, behavior: 'smooth'}})" aria-label="Back to top" title="Scroll to top">
     ↑ Top
   </button>

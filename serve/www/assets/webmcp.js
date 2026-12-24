@@ -9,14 +9,25 @@
   'use strict';
 
   var TOOL_REGISTRY = {};
+  var NATIVE_DESCRIPTORS = {};
+  var NATIVE_REGISTERED_NAMES = {};
+  var PROVIDE_CONTEXT_SYNCED = false;
 
-  // 1. Native-Safe ModelContext Detection (NEVER overwrite a read-only native navigator.modelContext)
-  var nativeNavCtx = (typeof navigator !== 'undefined' && navigator.modelContext && typeof navigator.modelContext.registerTool === 'function')
-    ? navigator.modelContext
-    : null;
-  var nativeDocCtx = (typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.registerTool === 'function')
-    ? document.modelContext
-    : null;
+  // 1. Native-Safe ModelContext Detection (supports both registerTool AND provideContext,
+  //    and NEVER overwrites or locks navigator.modelContext so late-injecting extensions work)
+  function getNativeModelContext() {
+    if (typeof navigator !== 'undefined' && navigator.modelContext &&
+        (typeof navigator.modelContext.registerTool === 'function' ||
+         typeof navigator.modelContext.provideContext === 'function')) {
+      return navigator.modelContext;
+    }
+    if (typeof document !== 'undefined' && document.modelContext &&
+        (typeof document.modelContext.registerTool === 'function' ||
+         typeof document.modelContext.provideContext === 'function')) {
+      return document.modelContext;
+    }
+    return null;
+  }
 
   var polyfillCtx = {
     tools: TOOL_REGISTRY,
@@ -37,20 +48,8 @@
   if (typeof window !== 'undefined') {
     window.__sneWebMCP = polyfillCtx;
     if (!window.modelContext) {
-      try { window.modelContext = nativeNavCtx || nativeDocCtx || polyfillCtx; } catch (e) {}
+      try { window.modelContext = getNativeModelContext() || polyfillCtx; } catch (e) {}
     }
-  }
-  if (typeof document !== 'undefined' && !document.modelContext) {
-    try { document.modelContext = nativeNavCtx || polyfillCtx; } catch (e) {}
-  }
-  if (typeof navigator !== 'undefined' && !navigator.modelContext) {
-    try {
-      Object.defineProperty(navigator, 'modelContext', {
-        value: polyfillCtx,
-        configurable: true,
-        writable: false
-      });
-    } catch (e) {}
   }
 
   // 2. Human-in-the-Loop & AI Agent Consent Handling (W3C WebMCP Standard)
@@ -61,7 +60,7 @@
       }
       var form = event.target;
       if (form && (form.hasAttribute('toolsensitive') || form.getAttribute('tool-sensitive') === 'true')) {
-        var ctx = nativeNavCtx || nativeDocCtx || polyfillCtx;
+        var ctx = getNativeModelContext() || polyfillCtx;
         if (ctx && typeof ctx.requestUserInteraction === 'function') {
           try {
             ctx.requestUserInteraction({
@@ -176,9 +175,11 @@
         };
       }
     };
+    NATIVE_DESCRIPTORS[tool.name] = nativeDescriptor;
 
-    var primaryNative = nativeNavCtx || nativeDocCtx;
-    if (primaryNative && typeof primaryNative.registerTool === 'function') {
+    var primaryNative = getNativeModelContext();
+    if (primaryNative && typeof primaryNative.registerTool === 'function' && !NATIVE_REGISTERED_NAMES[tool.name]) {
+      NATIVE_REGISTERED_NAMES[tool.name] = true;
       try {
         var p = primaryNative.registerTool(nativeDescriptor);
         if (p && typeof p.then === 'function') {
@@ -194,6 +195,51 @@
         }
       }
     }
+  }
+
+  function syncNativeModelContext() {
+    var primaryNative = getNativeModelContext();
+    if (!primaryNative) return false;
+    var allDescs = Object.values(NATIVE_DESCRIPTORS);
+    if (!allDescs.length) return false;
+
+    if (typeof primaryNative.registerTool === 'function') {
+      allDescs.forEach(function(desc) {
+        if (NATIVE_REGISTERED_NAMES[desc.name]) return;
+        NATIVE_REGISTERED_NAMES[desc.name] = true;
+        try {
+          var p = primaryNative.registerTool(desc);
+          if (p && typeof p.then === 'function') {
+            p.catch(function(err) {
+              if (err && err.name !== 'InvalidStateError') {
+                console.warn('[WebMCP] registerTool rejected for', desc.name, err);
+              }
+            });
+          }
+        } catch (err) {
+          if (err && err.name !== 'InvalidStateError') {
+            console.warn('[WebMCP] registerTool failed for', desc.name, err);
+          }
+        }
+      });
+      return true;
+    }
+
+    if (typeof primaryNative.provideContext === 'function' && !PROVIDE_CONTEXT_SYNCED) {
+      PROVIDE_CONTEXT_SYNCED = true;
+      try {
+        var pCtx = primaryNative.provideContext({ tools: allDescs });
+        if (pCtx && typeof pCtx.then === 'function') {
+          pCtx.catch(function(err) {
+            console.warn('[WebMCP] provideContext rejected:', err);
+          });
+        }
+        return true;
+      } catch (err) {
+        console.warn('[WebMCP] provideContext failed:', err);
+      }
+    }
+    return false;
   }
 
   // ==========================================
@@ -1088,10 +1134,21 @@
 
   if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', initDeclarativeTools);
+      document.addEventListener('DOMContentLoaded', function() {
+        initDeclarativeTools();
+        syncNativeModelContext();
+      });
     } else {
       initDeclarativeTools();
+      syncNativeModelContext();
     }
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('load', syncNativeModelContext);
+  }
+  if (typeof setTimeout === 'function') {
+    setTimeout(syncNativeModelContext, 500);
+    setTimeout(syncNativeModelContext, 1500);
   }
 
 })();

@@ -951,6 +951,6 @@ function _fmt_field_val($field): string {
     </p>
   </footer>
 <script src="/assets/catalog-table.js?v=2"></script>
-<script src="/assets/webmcp.js"></script>
+<script src="/assets/webmcp.js?v=3"></script>
 </body>
 </html>

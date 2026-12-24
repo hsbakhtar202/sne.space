@@ -625,6 +625,7 @@ def find_similar_events(
     *,
     limit: int = 10,
     cross_class: bool = False,
+    has_event_file: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
     """Find historical events with comparable physical characteristics (M_peak, z, class, shape)."""
     limit = max(1, min(30, int(limit)))
@@ -651,6 +652,12 @@ def find_similar_events(
     m_abs_t = (bazin_t.get("M_peak") if bazin_t and bazin_t.get("M_peak") is not None else ps_t["M_peak"])
     dm15_t = bazin_t.get("delta_m15") if bazin_t else None
 
+    target_quant_dims: List[str] = []
+    if m_abs_t is not None:
+        target_quant_dims.append("M_peak")
+    if z_t is not None and z_t > 0:
+        target_quant_dims.append("log10_z")
+
     # Query catalog_store for well-observed comparison pool
     pool: List[dict] = []
     if catalog_store is not None:
@@ -665,17 +672,38 @@ def find_similar_events(
                 q_kwargs["type_filter"] = target_family
             q = catalog_store.query(**q_kwargs)
             pool = list(q.get("items") or [])
+            # Also include recent well-observed events (which are guaranteed to have local JSON on disk)
+            q_recent = catalog_store.query(
+                sort="discoverdate",
+                order="desc",
+                page=1,
+                limit=250,
+                type_filter=(target_family if (not cross_class and target_family not in ("Unclassified", "")) else ""),
+            )
+            seen = {r.get("name") for r in pool}
+            for r in (q_recent.get("items") or []):
+                if r.get("name") not in seen:
+                    pool.append(r)
+                    seen.add(r.get("name"))
             if len(pool) < limit * 2 and "type_filter" in q_kwargs:
-                # Broaden if narrow class filter returned too few
                 q2 = catalog_store.query(sort="phot", order="desc", page=1, limit=250)
-                seen = {r.get("name") for r in pool}
                 for r in (q2.get("items") or []):
                     if r.get("name") not in seen:
                         pool.append(r)
+                        seen.add(r.get("name"))
         except Exception:
             pool = []
 
+    def _has_local_phot(cand_n: str) -> bool:
+        if has_event_file is not None:
+            try:
+                return bool(has_event_file(cand_n))
+            except Exception:
+                return False
+        return load_event_data(cand_n) is not None
+
     scored: List[Dict[str, Any]] = []
+    skipped_missing_evidence = 0
     for row in pool:
         cand_name = str(row.get("name") or "").strip()
         if not cand_name or cand_name.lower() == canon.lower():
@@ -691,43 +719,60 @@ def find_similar_events(
         except (TypeError, ValueError):
             c_mag = None
 
-        c_mu, _, c_dl = _compute_distance_modulus(c_z)
+        c_mu, _, _ = _compute_distance_modulus(c_z)
         c_m_abs = round(c_mag - c_mu, 3) if (c_mag is not None and c_mu is not None) else None
 
-        # Compute standardized physical distance
+        # Track matched vs missing quantitative dimensions — missing evidence NEVER counts as 0 distance
         dist_sq = 0.0
-        dims = 0
+        matched_dims: List[str] = []
+        missing_dims: List[str] = []
+
         delta_m_abs = None
-        if m_abs_t is not None and c_m_abs is not None:
-            delta_m_abs = round(c_m_abs - m_abs_t, 3)
-            dist_sq += (delta_m_abs / 0.6) ** 2
-            dims += 1
+        if m_abs_t is not None:
+            if c_m_abs is not None:
+                delta_m_abs = round(c_m_abs - m_abs_t, 3)
+                dist_sq += (delta_m_abs / 0.6) ** 2
+                matched_dims.append("M_peak")
+            else:
+                missing_dims.append("M_peak")
 
         delta_log_z = None
-        if z_t is not None and z_t > 0 and c_z is not None and c_z > 0:
-            delta_log_z = round(math.log10(c_z) - math.log10(z_t), 3)
-            dist_sq += (delta_log_z / 0.8) ** 2
-            dims += 1
+        if z_t is not None and z_t > 0:
+            if c_z is not None and c_z > 0:
+                delta_log_z = round(math.log10(c_z) - math.log10(z_t), 3)
+                dist_sq += (delta_log_z / 0.8) ** 2
+                matched_dims.append("log10_z")
+            else:
+                missing_dims.append("log10_z")
+
+        # Require at least one quantitative physical measurement when target has quantitative measurements
+        if target_quant_dims and not matched_dims:
+            skipped_missing_evidence += 1
+            continue
 
         same_family = (c_family == target_family)
+        quant_count = len(matched_dims)
+        total_dims = quant_count + 1
         if not same_family:
             dist_sq += 2.25  # +1.5 sigma penalty for cross-class
-            dims += 1
-        else:
-            dims += 1
+        matched_dims.append("class_family")
 
-        if dims == 0:
-            continue
-        phys_dist = math.sqrt(dist_sq / dims)
-        sim_score = round(1.0 / (1.0 + phys_dist), 4)
+        phys_dist = math.sqrt(dist_sq / total_dims)
+        evidence_coverage = round(quant_count / len(target_quant_dims), 3) if target_quant_dims else 0.5
+        sim_score = round((1.0 / (1.0 + phys_dist)) * evidence_coverage, 4)
 
-        scored.append({
+        local_phot = _has_local_phot(cand_name)
+        item_out: Dict[str, Any] = {
             "name": cand_name,
             "claimed_type": c_type or "Unclassified",
             "class_family": c_family,
             "same_class_family": same_family,
             "similarity_score": sim_score,
             "physical_distance": round(phys_dist, 3),
+            "evidence_coverage": evidence_coverage,
+            "matched_dimensions": matched_dims,
+            "missing_dimensions": missing_dims,
+            "photometry_available": local_phot,
             "discover_date": row.get("discover_date") or row.get("date"),
             "redshift": c_z,
             "m_peak": c_mag,
@@ -736,15 +781,20 @@ def find_similar_events(
             "delta_log10_z": delta_log_z,
             "phot_count": int(row.get("phot_count") or row.get("phot") or 0),
             "spec_count": int(row.get("spec_count") or row.get("spec") or 0),
-            "compare_url": f"/api/research/compare?events={canon},{cand_name}",
-        })
+        }
+        if local_phot:
+            item_out["compare_url"] = f"/api/research/compare?events={canon},{cand_name}"
+        scored.append(item_out)
 
-    scored.sort(key=lambda x: (-x["similarity_score"], -x["phot_count"]))
+    # Sort primarily by similarity_score, breaking ties in favor of locally comparable light curves & photometry count
+    scored.sort(key=lambda x: (-x["similarity_score"], not x["photometry_available"], -x["phot_count"]))
     top = scored[:limit]
 
-    # Enrich top 5 analogs with exact Bazin delta_m15 comparison when target has a Bazin fit
+    # Enrich top 5 locally-available analogs with exact Bazin delta_m15 comparison when target has a Bazin fit
     if dm15_t is not None:
         for item in top[:5]:
+            if not item.get("photometry_available"):
+                continue
             c_data = load_event_data(item["name"])
             if not c_data:
                 continue
@@ -770,20 +820,24 @@ def find_similar_events(
             "spec_count": len(ev_data.get("spectra") or []),
         },
         "pool_evaluated": len(pool),
+        "skipped_insufficient_evidence": skipped_missing_evidence,
         "similar_events": top,
         "methodology": {
             "description": (
                 "Standardized physical-space nearest-neighbor search over well-observed catalog events "
                 "using extinction-corrected peak absolute magnitude (sigma_M=0.6 mag), log10(z) "
-                "(sigma_logz=0.8 dex), and spectroscopic class family, plus Bazin delta_m15 refinement on top analogs."
+                "(sigma_logz=0.8 dex), and spectroscopic class family, weighted by quantitative evidence_coverage "
+                "so missing measurements never inflate similarity. compare_url is emitted only for events with "
+                "locally available photometry."
             ),
-            "similarity_formula": "similarity_score = 1 / (1 + sqrt(mean(standardized_deltas^2)))",
+            "similarity_formula": "similarity_score = (1 / (1 + sqrt(mean(standardized_deltas^2)))) * evidence_coverage",
         },
         "uncertainty": {
             "target_M_peak_err": ps_t["M_peak_err"],
             "notes": (
+                "Candidates missing both M_peak and redshift are excluded when the target has quantitative measurements. "
                 "Candidate M_peak_approx uses catalog peak apparent mag and Flat Lambda-CDM distance modulus "
-                "without per-candidate host dust correction; run /api/research/compare for full extinction-corrected Bazin alignment."
+                "without per-candidate host dust correction."
             ),
         },
         "sources": _extract_sources(ev_data, limit=8),
@@ -864,6 +918,9 @@ def get_classification_evidence(
     contradicting: List[Dict[str, Any]] = []
     missing: List[str] = []
     recommended: List[str] = []
+    verified_domains: List[str] = []
+    contradicted_domains: List[str] = []
+    unavailable_domains: List[str] = []
 
     # 1. Source consensus vs disagreement across claimedtype entries
     if claimed_entries:
@@ -872,9 +929,11 @@ def get_classification_evidence(
             "finding": f"Primary classification '{primary_type}' reported across {len(claimed_entries)} catalog assertion(s).",
             "evidence": claimed_entries[:5],
         })
+        verified_domains.append("catalog_provenance")
     else:
         missing.append("No spectroscopic or photometric classification assertions recorded.")
         recommended.append("Obtain a classification spectrum covering 4000-8000 A.")
+        unavailable_domains.append("catalog_provenance")
 
     distinct_families = {_canonical_class_family(t) for t in distinct_types}
     if len(distinct_families) > 1:
@@ -882,6 +941,7 @@ def get_classification_evidence(
             "domain": "classification_disagreement",
             "finding": f"Multiple incompatible class families claimed in catalog records: {sorted(distinct_families)} (raw: {distinct_types}).",
         })
+        contradicted_domains.append("catalog_provenance")
 
     if ledger_conflicts:
         contradicting.append({
@@ -889,6 +949,12 @@ def get_classification_evidence(
             "finding": f"{len(ledger_conflicts)} active multi-source conflict(s) recorded in the tri-temporal ledger.",
             "records": ledger_conflicts[:5],
         })
+        contradicted_domains.append("ledger_history")
+    elif ledger_history:
+        verified_domains.append("ledger_history")
+    else:
+        missing.append("No tri-temporal change-ledger history records exist yet for this event (ingested prior to ledger tracking or unchanged since baseline).")
+        unavailable_domains.append("ledger_history")
 
     # 2. Luminosity check against canonical class envelope
     m_abs = (bazin.get("M_peak") if bazin and bazin.get("M_peak") is not None else ps["M_peak"])
@@ -899,14 +965,17 @@ def get_classification_evidence(
                 "domain": "luminosity",
                 "finding": f"M_peak={m_abs:.2f} ± {ps['M_peak_err']:.2f} lies within canonical {family} envelope [{lo}, {hi}] ({env['citation']}).",
             })
+            verified_domains.append("luminosity")
         else:
             contradicting.append({
                 "domain": "luminosity",
                 "finding": f"M_peak={m_abs:.2f} ± {ps['M_peak_err']:.2f} falls OUTSIDE canonical {family} envelope [{lo}, {hi}] ({env['citation']}).",
             })
-    elif m_abs is None:
-        missing.append("Peak absolute magnitude M_peak unavailable (missing spectroscopic redshift z or peak photometry).")
+            contradicted_domains.append("luminosity")
+    else:
+        missing.append("Peak absolute magnitude M_peak unavailable or class family has no canonical luminosity envelope (missing spectroscopic redshift z or peak photometry).")
         recommended.append("Measure host-galaxy or transient spectroscopic redshift z.")
+        unavailable_domains.append("luminosity")
 
     # 3. Light-curve decline rate check (Bazin delta_m15)
     if env and bazin and bazin.get("delta_m15") is not None:
@@ -917,14 +986,20 @@ def get_classification_evidence(
                 "domain": "light_curve_shape",
                 "finding": f"Rest-frame Bazin delta_m15={dm15:.2f} mag matches canonical {family} range [{d_lo}, {d_hi}].",
             })
+            verified_domains.append("light_curve_shape")
         else:
             contradicting.append({
                 "domain": "light_curve_shape",
                 "finding": f"Rest-frame Bazin delta_m15={dm15:.2f} mag deviates from canonical {family} range [{d_lo}, {d_hi}].",
             })
-    elif ps["detection_count"] < 5:
-        missing.append(f"Insufficient photometry ({ps['detection_count']} detections) for parametric Bazin light-curve shape check.")
-        recommended.append("Collect multi-epoch optical photometry spanning rise and +15 d post-peak.")
+            contradicted_domains.append("light_curve_shape")
+    else:
+        if ps["detection_count"] < 5:
+            missing.append(f"Insufficient photometry ({ps['detection_count']} detections) for parametric Bazin light-curve decline-rate (delta_m15) check.")
+        else:
+            missing.append(f"Parametric Bazin decline rate (delta_m15) could not be fitted from the {ps['detection_count']} available detections (phase coverage or plateau shape did not yield a converged single-peak decline rate).")
+        recommended.append("Collect multi-epoch optical photometry spanning rise through +20 d post-peak for parametric decline-rate verification.")
+        unavailable_domains.append("light_curve_shape")
 
     # 4. Spectroscopic diagnostic line check
     if spec_lines and isinstance(spec_lines.get("lines"), list):
@@ -939,28 +1014,54 @@ def get_classification_evidence(
                     "finding": f"Diagnostic {family} spectral line(s) measured in spectrum: {matched_diag}.",
                     "lines": [ln for ln in detected if any(d.lower() in str(ln.get("line") or ln.get("name") or "").lower() for d in matched_diag)],
                 })
+                verified_domains.append("spectroscopy")
             if matched_forb:
                 contradicting.append({
                     "domain": "spectroscopy",
                     "finding": f"Unexpected absorption/feature for {family} detected near {matched_forb} — verify host contamination or misclassification.",
                 })
-    elif spec_count == 0:
-        missing.append("No public spectra stored in catalog for automated line-velocity verification.")
-        recommended.append("Ingest or acquire optical spectrum (WISeREP / TNS) to verify diagnostic ejecta lines.")
+                contradicted_domains.append("spectroscopy")
+            if not matched_diag and not matched_forb:
+                missing.append(f"{spec_count} spectrum/spectra present, but automated diagnostic line measurement did not detect canonical {family} lines ({env['diagnostic_lines']}) in epoch 0.")
+                unavailable_domains.append("spectroscopy")
+        else:
+            unavailable_domains.append("spectroscopy")
+    else:
+        if spec_count == 0:
+            missing.append("No public spectra stored in catalog for automated line-velocity verification.")
+            recommended.append("Ingest or acquire optical spectrum (WISeREP / TNS) to verify diagnostic ejecta lines.")
+        else:
+            missing.append(f"{spec_count} spectrum/spectra present in catalog, but automated rest-frame line measurement could not extract diagnostic features from epoch 0.")
+        unavailable_domains.append("spectroscopy")
 
-    consistency = "consistent"
+    total_core_domains = 5
+    evaluated_domains = len(set(verified_domains) | set(contradicted_domains))
+    completeness_ratio = round(evaluated_domains / total_core_domains, 2)
+
     if contradicting and supporting:
         consistency = "contested"
     elif contradicting and not supporting:
         consistency = "inconsistent"
     elif not supporting:
         consistency = "unverified"
+    elif completeness_ratio >= 0.8:
+        consistency = "verified_consistent"
+    else:
+        consistency = "partially_consistent"
 
     return {
         "event": canon,
         "primary_classification": primary_type,
         "class_family": family,
         "consistency_status": consistency,
+        "evidence_completeness": {
+            "verified_domains": sorted(set(verified_domains)),
+            "contradicted_domains": sorted(set(contradicted_domains)),
+            "unavailable_domains": sorted(set(unavailable_domains)),
+            "evaluated_count": evaluated_domains,
+            "total_core_domains": total_core_domains,
+            "completeness_ratio": completeness_ratio,
+        },
         "supporting_evidence": supporting,
         "contradicting_evidence": contradicting,
         "missing_evidence": missing,
@@ -1035,6 +1136,7 @@ def compare_light_curves(
     load_event_data: Callable[[str], Optional[dict]],
     *,
     band: Optional[str] = None,
+    catalog_store: Any = None,
 ) -> Dict[str, Any]:
     """Compare 2-5 supernovae on a common rest-frame phase grid with Bazin parameters."""
     cleaned = [str(n).strip() for n in event_names if str(n).strip()][:5]
@@ -1042,16 +1144,31 @@ def compare_light_curves(
         return {"error": "Provide at least 2 event names (e.g. events=SN2023ixf,SN2024ggi)."}
 
     req_band = _normalize_band(band) if band else None
-    loaded: List[Tuple[str, dict, List[dict]]] = []
+    loaded: List[Tuple[str, dict, List[dict], str]] = []
     missing_names: List[str] = []
+    warnings: List[str] = []
     for raw in cleaned:
         res_name, _ = resolve_event(raw)
         canon = res_name or raw
         ev_data = load_event_data(canon)
-        if not ev_data:
-            missing_names.append(raw)
+        if ev_data:
+            loaded.append((canon, ev_data, _extract_detections(ev_data), "full_photometry"))
             continue
-        loaded.append((canon, ev_data, _extract_detections(ev_data)))
+        # Graceful fallback to catalog_store metadata if historical JSON is not cached locally yet
+        meta = None
+        if catalog_store is not None and hasattr(catalog_store, "get_meta"):
+            try:
+                meta = catalog_store.get_meta(canon)
+            except Exception:
+                meta = None
+        if meta:
+            loaded.append((canon, meta, [], "metadata_only"))
+            warnings.append(
+                f"{canon} exists in the catalog index, but its full photometry JSON is not cached locally yet; "
+                "peak luminosity comparison uses catalog metadata while phase-aligned light-curve points are unavailable."
+            )
+        else:
+            missing_names.append(raw)
 
     if len(loaded) < 2:
         return {"error": f"Need at least 2 valid events to compare; missing: {missing_names}"}
@@ -1061,7 +1178,7 @@ def compare_light_curves(
     if not chosen_band:
         band_presence: Dict[str, int] = {}
         band_total: Dict[str, int] = {}
-        for _, _, pts in loaded:
+        for _, _, pts, _ in loaded:
             per_ev: Dict[str, int] = {}
             for p in pts:
                 per_ev[p["band"]] = per_ev.get(p["band"], 0) + 1
@@ -1074,7 +1191,7 @@ def compare_light_curves(
 
     profiles: List[Dict[str, Any]] = []
     all_sources: Dict[str, List[dict]] = {}
-    for canon, ev_data, pts in loaded:
+    for canon, ev_data, pts, phot_status in loaded:
         z, z_err = _first_float(ev_data, "redshift")
         ps = _photometric_summary(ev_data, z, z_err)
         band_pts = [p for p in pts if p["band"] == chosen_band] if chosen_band else pts
@@ -1101,6 +1218,7 @@ def compare_light_curves(
         profiles.append({
             "name": canon,
             "claimed_type": _first_val(ev_data, "claimedtype") or "Unclassified",
+            "photometry_status": phot_status,
             "redshift": z,
             "band_used": used_band,
             "points_in_band": len(band_pts),
@@ -1161,6 +1279,7 @@ def compare_light_curves(
         "events": profiles,
         "pairwise_comparisons": comparisons,
         "missing_events": missing_names,
+        "warnings": warnings,
         "methodology": {
             "description": (
                 "Aligns photometry to rest-frame phase = (MJD - t_max)/(1 + z), subtracts Flat Lambda-CDM "
