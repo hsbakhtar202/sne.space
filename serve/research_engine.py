@@ -24,6 +24,8 @@ from __future__ import annotations
 import math
 import re
 import statistics
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -720,8 +722,66 @@ def find_anomalous_transients(
 
 
 # ---------------------------------------------------------------------------
-# 2. find_similar_events
+# 2. find_similar_events (with 5-min thread-safe candidate pool RAM cache)
 # ---------------------------------------------------------------------------
+
+_SIMILAR_POOL_CACHE: Dict[Tuple[int, str, bool], Tuple[float, List[dict]]] = {}
+_LOCAL_PHOT_CACHE: Dict[str, Tuple[float, bool]] = {}
+_SIMILAR_POOL_LOCK = threading.Lock()
+_SIMILAR_POOL_TTL_SEC = 300.0
+
+
+def _get_similar_candidate_pool(catalog_store: Any, target_family: str, cross_class: bool, limit: int) -> List[dict]:
+    if catalog_store is None:
+        return []
+    fam_key = "" if (cross_class or target_family in ("Unclassified", "")) else target_family
+    cache_key = (id(catalog_store), fam_key, bool(cross_class))
+    now = time.monotonic()
+    with _SIMILAR_POOL_LOCK:
+        cached = _SIMILAR_POOL_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _SIMILAR_POOL_TTL_SEC:
+            return cached[1]
+
+    pool: List[dict] = []
+    try:
+        q_kwargs: Dict[str, Any] = {
+            "sort": "phot",
+            "order": "desc",
+            "page": 1,
+            "limit": 250,
+        }
+        if fam_key:
+            q_kwargs["type_filter"] = fam_key
+        q = catalog_store.query(**q_kwargs)
+        pool = list(q.get("items") or [])
+        q_recent = catalog_store.query(
+            sort="discoverdate",
+            order="desc",
+            page=1,
+            limit=250,
+            type_filter=fam_key,
+        )
+        seen = {r.get("name") for r in pool}
+        for r in (q_recent.get("items") or []):
+            if r.get("name") not in seen:
+                pool.append(r)
+                seen.add(r.get("name"))
+        if len(pool) < limit * 2 and fam_key:
+            q2 = catalog_store.query(sort="phot", order="desc", page=1, limit=250)
+            for r in (q2.get("items") or []):
+                if r.get("name") not in seen:
+                    pool.append(r)
+                    seen.add(r.get("name"))
+    except Exception:
+        pool = []
+
+    if pool:
+        with _SIMILAR_POOL_LOCK:
+            if len(_SIMILAR_POOL_CACHE) > 64:
+                _SIMILAR_POOL_CACHE.clear()
+            _SIMILAR_POOL_CACHE[cache_key] = (now, pool)
+    return pool
+
 
 def find_similar_events(
     name: str,
@@ -764,49 +824,27 @@ def find_similar_events(
     if z_t is not None and z_t > 0:
         target_quant_dims.append("log10_z")
 
-    # Query catalog_store for well-observed comparison pool
-    pool: List[dict] = []
-    if catalog_store is not None:
-        try:
-            q_kwargs: Dict[str, Any] = {
-                "sort": "phot",
-                "order": "desc",
-                "page": 1,
-                "limit": 250,
-            }
-            if not cross_class and target_family not in ("Unclassified", ""):
-                q_kwargs["type_filter"] = target_family
-            q = catalog_store.query(**q_kwargs)
-            pool = list(q.get("items") or [])
-            # Also include recent well-observed events (which are guaranteed to have local JSON on disk)
-            q_recent = catalog_store.query(
-                sort="discoverdate",
-                order="desc",
-                page=1,
-                limit=250,
-                type_filter=(target_family if (not cross_class and target_family not in ("Unclassified", "")) else ""),
-            )
-            seen = {r.get("name") for r in pool}
-            for r in (q_recent.get("items") or []):
-                if r.get("name") not in seen:
-                    pool.append(r)
-                    seen.add(r.get("name"))
-            if len(pool) < limit * 2 and "type_filter" in q_kwargs:
-                q2 = catalog_store.query(sort="phot", order="desc", page=1, limit=250)
-                for r in (q2.get("items") or []):
-                    if r.get("name") not in seen:
-                        pool.append(r)
-                        seen.add(r.get("name"))
-        except Exception:
-            pool = []
+    # Query catalog_store for well-observed comparison pool (cached 5 min in RAM per class family)
+    pool = _get_similar_candidate_pool(catalog_store, target_family, cross_class, limit)
 
     def _has_local_phot(cand_n: str) -> bool:
+        now_t = time.monotonic()
+        with _SIMILAR_POOL_LOCK:
+            hit = _LOCAL_PHOT_CACHE.get(cand_n)
+            if hit and (now_t - hit[0]) < _SIMILAR_POOL_TTL_SEC:
+                return hit[1]
         if has_event_file is not None:
             try:
-                return bool(has_event_file(cand_n))
+                val = bool(has_event_file(cand_n))
             except Exception:
-                return False
-        return load_event_data(cand_n) is not None
+                val = False
+        else:
+            val = load_event_data(cand_n) is not None
+        with _SIMILAR_POOL_LOCK:
+            if len(_LOCAL_PHOT_CACHE) > 2000:
+                _LOCAL_PHOT_CACHE.clear()
+            _LOCAL_PHOT_CACHE[cand_n] = (now_t, val)
+        return val
 
     scored: List[Dict[str, Any]] = []
     skipped_missing_evidence = 0
