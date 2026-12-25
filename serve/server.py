@@ -2655,26 +2655,59 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
             name = str(args.get("name", args.get("q", ""))).strip()
             resolved, _ = _resolve_event(name)
             canon_name = resolved or name
-            _, fp = _find_event_file(canon_name)
-            if not fp or not fp.is_file():
-                res = {"error": f"Supernova '{name}' not found in catalog."}
-            else:
+            _, fp = _find_event_file_direct(canon_name)
+            ev_data = None
+            data_completeness = "full_event_record"
+            if fp and fp.is_file():
                 raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
                 ev_data = next(iter(raw.values())) if len(raw) == 1 else raw.get(canon_name, {})
+            else:
+                store = _get_catalog_store()
+                if store is not None:
+                    meta_row = store.get_meta(canon_name)
+                    if isinstance(meta_row, dict) and meta_row:
+                        ev_data = meta_row
+                        data_completeness = "catalog_metadata_only"
+            if not ev_data:
+                res = {"error": f"Supernova '{name}' not found in catalog."}
+            else:
                 ra_deg, dec_deg, ra_str, dec_str = None, None, "", ""
                 if extract_coords is not None:
                     ra_deg, dec_deg, ra_str, dec_str = extract_coords(ev_data)
+                def _ev_first(k: str):
+                    v = ev_data.get(k)
+                    if isinstance(v, list) and v:
+                        return v[0].get("value") if isinstance(v[0], dict) else v[0]
+                    if isinstance(v, dict):
+                        return v.get("value")
+                    return v
+                def _link_count(arr_key: str, link_key: str) -> int:
+                    arr = ev_data.get(arr_key)
+                    if isinstance(arr, list):
+                        return len(arr)
+                    lk = ev_data.get(link_key)
+                    if isinstance(lk, str) and lk.strip():
+                        try:
+                            return int(lk.split(",")[0].strip())
+                        except (ValueError, IndexError):
+                            pass
+                    return 0
                 res = {
                     "name": canon_name,
-                    "claimed_type": (ev_data.get("claimedtype", [{}])[0].get("value") if ev_data.get("claimedtype") else None),
-                    "discover_date": (ev_data.get("discoverdate", [{}])[0].get("value") if ev_data.get("discoverdate") else None),
-                    "host": (ev_data.get("host", [{}])[0].get("value") if ev_data.get("host") else None),
+                    "claimed_type": _ev_first("claimedtype"),
+                    "discover_date": _ev_first("discoverdate"),
+                    "max_app_mag": _ev_first("maxappmag"),
+                    "redshift": _ev_first("redshift"),
+                    "host": _ev_first("host"),
                     "coordinates": {"ra_deg": ra_deg, "dec_deg": dec_deg, "ra_sexagesimal": ra_str, "dec_sexagesimal": dec_str},
-                    "photometry_count": len(ev_data.get("photometry", [])),
-                    "spectra_count": len(ev_data.get("spectra", [])),
+                    "photometry_count": _link_count("photometry", "photolink"),
+                    "spectra_count": _link_count("spectra", "spectralink"),
+                    "data_completeness": data_completeness,
                     "pro_url": f"https://sne.space/sne/{canon_name}/",
                     "story_url": f"https://sne.space/sne/{canon_name}/story"
                 }
+                if ev_data.get("references"):
+                    res["references"] = ev_data.get("references")
 
         elif tool_name in ("get_lightcurve", "get_photometry", "get_supernova_photometry"):
             name = str(args.get("name", args.get("q", ""))).strip()
@@ -3012,15 +3045,18 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
             if not name:
                 res = {"error": "Missing required parameter 'name'"}
             else:
+                _store = _get_catalog_store()
                 def _load_ev_json(ev_name: str):
-                    _, fp = _find_event_file(ev_name)
-                    if not fp or not fp.is_file():
-                        return None
-                    try:
-                        raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                        return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
-                    except Exception:
-                        return None
+                    _, fp = _find_event_file_direct(ev_name)
+                    if fp and fp.is_file():
+                        try:
+                            raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                            return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
+                        except Exception:
+                            pass
+                    if _store is not None:
+                        return _store.get_meta(ev_name)
+                    return None
                 cc = args.get("cross_class", False)
                 if isinstance(cc, str):
                     cc = cc.strip().lower() in ("1", "true", "yes")
@@ -3031,7 +3067,7 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
                     name,
                     _resolve_event,
                     _load_ev_json,
-                    _get_catalog_store(),
+                    _store,
                     limit=int(args.get("limit", 10)),
                     cross_class=bool(cc),
                     has_event_file=_has_local_ev,
@@ -3043,15 +3079,18 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
             if not name:
                 res = {"error": "Missing required parameter 'name'"}
             else:
+                _store = _get_catalog_store()
                 def _load_ev_json(ev_name: str):
-                    _, fp = _find_event_file(ev_name)
-                    if not fp or not fp.is_file():
-                        return None
-                    try:
-                        raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                        return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
-                    except Exception:
-                        return None
+                    _, fp = _find_event_file_direct(ev_name)
+                    if fp and fp.is_file():
+                        try:
+                            raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                            return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
+                        except Exception:
+                            pass
+                    if _store is not None:
+                        return _store.get_meta(ev_name)
+                    return None
                 res = _research_class_ev(name, _resolve_event, _load_ev_json)
 
         elif tool_name == "compare_light_curves":
@@ -3062,7 +3101,7 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
             else:
                 ev_list = [x.strip() for x in str(raw_events or "").split(",") if x.strip()]
             def _load_ev_json(ev_name: str):
-                _, fp = _find_event_file(ev_name)
+                _, fp = _find_event_file_direct(ev_name)
                 if not fp or not fp.is_file():
                     return None
                 try:
@@ -3086,15 +3125,18 @@ def _execute_mcp_tool_by_name(tool_name: str, args: dict, client_meta: dict) -> 
             if not name or not hyp:
                 res = {"error": "Missing required parameters 'name' and 'hypothesis'"}
             else:
+                _store = _get_catalog_store()
                 def _load_ev_json(ev_name: str):
-                    _, fp = _find_event_file(ev_name)
-                    if not fp or not fp.is_file():
-                        return None
-                    try:
-                        raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                        return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
-                    except Exception:
-                        return None
+                    _, fp = _find_event_file_direct(ev_name)
+                    if fp and fp.is_file():
+                        try:
+                            raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                            return next(iter(raw.values())) if len(raw) == 1 else raw.get(ev_name)
+                        except Exception:
+                            pass
+                    if _store is not None:
+                        return _store.get_meta(ev_name)
+                    return None
                 res = _research_eval(name, hyp, _resolve_event, _load_ev_json)
         else:
             res = {"error": f"Unknown tool '{tool_name}'"}
